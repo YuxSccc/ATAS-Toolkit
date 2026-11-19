@@ -1,5 +1,14 @@
 # ATAS to MT5 Bridge
 
+## Training plan CSV export
+
+The standalone `Training Plan Export V1` indicator exports final native Long/Short
+drawings after training. Its chart button opens a dialog for multiple time ranges,
+then finds entry-level touches and the first TP/SL touch within each range.
+It separates plan start from simulated entry time, retains pending and open plans,
+and leaves ambiguous outcomes blank. Range fields are omitted from the CSV.
+See [setup and calculation rules](docs/TRAINING_PLAN_EXPORT.md).
+
 ## GC/MGC drawing sync
 
 The standalone `GC-MGC Drawing Sync V1` indicator displays native MGC rectangles
