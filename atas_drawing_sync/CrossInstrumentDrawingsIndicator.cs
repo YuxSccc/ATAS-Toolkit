@@ -246,11 +246,12 @@ public sealed class CrossInstrumentDrawingsIndicator : Indicator
                 }
                 void SourceLabel(double x, double y)
                 {
-                    if (!showSourceLabels || region.Width < 52 || region.Height < 26) return;
-                    var labelX = (int)Math.Clamp(x + 4, region.Left + 4, region.Right - 46);
-                    var labelY = (int)Math.Clamp(y - 19, region.Top + 4, region.Bottom - 22);
-                    context.FillRectangle(Color.FromArgb(210, 15, 18, 25), new Rectangle(labelX, labelY, 40, 18));
-                    context.DrawString("MGC", _font, lineColor, labelX + 4, labelY + 1);
+                    if (!showSourceLabels) return;
+                    var size = context.MeasureString("MGC", _font);
+                    if (region.Width < size.Width + 8 || region.Height < size.Height + 8) return;
+                    var labelX = (int)Math.Clamp(x + 4, region.Left + 4, region.Right - size.Width - 4);
+                    var labelY = (int)Math.Clamp(y - size.Height - 3, region.Top + 4, region.Bottom - size.Height - 4);
+                    context.DrawString("MGC", _font, lineColor, labelX, labelY);
                 }
                 if (shape.Kind == ShapeKind.TrendLine)
                 {
