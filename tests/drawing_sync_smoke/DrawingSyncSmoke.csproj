@@ -7,5 +7,6 @@
   <ItemGroup>
     <Compile Include="../../atas_drawing_sync/SyncModel.cs" Link="SyncModel.cs" />
     <Compile Include="../../atas_drawing_sync/NativeDrawingReader.cs" Link="NativeDrawingReader.cs" />
+    <Compile Include="../../atas_drawing_sync/NativeChartAccess.cs" Link="NativeChartAccess.cs" />
   </ItemGroup>
 </Project>

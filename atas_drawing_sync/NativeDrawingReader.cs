@@ -5,6 +5,7 @@ using System.Drawing;
 using System.Globalization;
 using System.Linq;
 using System.Reflection;
+using static CrossInstrumentDrawings.NativeChartAccess;
 
 namespace CrossInstrumentDrawings;
 
@@ -71,34 +72,10 @@ public sealed class NativeDrawingReader
     }
 
     public static object ResolveCore(object chart)
-    {
-        if (chart.GetType().FullName == "OFT.Platform.ViewModels.Charting.ChartCore") return chart;
-        if (Get(chart, "ChartCore") is { } direct) return direct;
-        // ChartInfo is ChartCoordinates in ATAS Classic; discover the field by its stable TYPE,
-        // not by its obfuscated name. Do not traverse arbitrary platform services.
-        for (var type = chart.GetType(); type != null; type = type.BaseType)
-        {
-            var field = type.GetFields(Members | BindingFlags.DeclaredOnly)
-                .FirstOrDefault(x => x.FieldType.FullName == "OFT.Platform.ViewModels.Charting.ChartCore");
-            if (field?.GetValue(chart) is { } core) return core;
-        }
-        throw new NotSupportedException("Unsupported chart adapter: " + chart.GetType().FullName);
-    }
+        => NativeChartAccess.ResolveCore(chart);
 
     private static object Require(object obj, string name)
         => Get(obj, name) ?? throw new MissingMemberException(obj.GetType().FullName, name);
-
-    private static object? Get(object obj, string name)
-    {
-        for (var type = obj.GetType(); type != null; type = type.BaseType)
-        {
-            var property = type.GetProperty(name, Members | BindingFlags.DeclaredOnly);
-            if (property != null && property.GetIndexParameters().Length == 0) return property.GetValue(obj);
-            var field = type.GetField(name, Members | BindingFlags.DeclaredOnly);
-            if (field != null) return field.GetValue(obj);
-        }
-        return null;
-    }
 
     private static bool Boolean(object obj, string name, bool fallback)
         => Get(obj, name) is bool value ? value : fallback;
