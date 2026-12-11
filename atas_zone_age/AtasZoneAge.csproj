@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <AssemblyName>RectangleAgeLabels</AssemblyName>
+    <ATAS_HOME Condition="'$(ATAS_HOME)' == ''">D:\ATAS Platform</ATAS_HOME>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="ZoneAgeSmoke" />
+    <Compile Include="../atas_drawing_sync/NativeChartAccess.cs" Link="NativeChartAccess.cs" />
+    <Reference Include="ATAS.Indicators"><HintPath>$(ATAS_HOME)\ATAS.Indicators.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="ATAS.DataFeedsCore"><HintPath>$(ATAS_HOME)\ATAS.DataFeedsCore.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="ATAS.Types"><HintPath>$(ATAS_HOME)\ATAS.Types.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="OFT.Platform.Core"><HintPath>$(ATAS_HOME)\OFT.Platform.Core.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="OFT.Rendering"><HintPath>$(ATAS_HOME)\OFT.Rendering.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Utils.Common"><HintPath>$(ATAS_HOME)\Utils.Common.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+</Project>
