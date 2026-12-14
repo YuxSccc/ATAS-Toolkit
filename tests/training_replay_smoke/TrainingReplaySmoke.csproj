@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../atas_training_export/TrainingAnalysis.cs;../../atas_training_export/TrainingCsv.cs;../../atas_training_export/TrainingStatistics.cs;../../atas_training_replay/ReplayTape.cs;../../atas_training_replay/ReplayBook.cs" />
+  </ItemGroup>
+</Project>

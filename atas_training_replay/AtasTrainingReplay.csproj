@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <AssemblyName>AtasTrainingReplay</AssemblyName>
+    <Version>1.2.2</Version>
+    <FileVersion>1.2.2.0</FileVersion>
+    <!-- Existing chart templates refer to this assembly identity. -->
+    <AssemblyVersion>1.1.1.0</AssemblyVersion>
+    <ATAS_HOME Condition="'$(ATAS_HOME)' == ''">D:\ATAS Platform</ATAS_HOME>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Checkpoint" />
+    <Compile Include="../atas_drawing_sync/NativeChartAccess.cs" Link="Shared/NativeChartAccess.cs" />
+    <Reference Include="OFT.Platform.Core"><HintPath>$(ATAS_HOME)\OFT.Platform.Core.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="SkiaSharp"><HintPath>$(ATAS_HOME)\SkiaSharp.dll</HintPath><Private>false</Private></Reference>
+    <Compile Include="../atas_training_export/TrainingAnalysis.cs;../atas_training_export/TrainingCsv.cs;../atas_training_export/TrainingStatistics.cs;../atas_training_export/TrainingStatisticsWindow.cs;../atas_training_export/TrainingExportDialog.cs;../atas_training_export/EquityChart.cs;../atas_training_export/NativePositionReader.cs" Link="Shared/%(Filename)%(Extension)" />
+    <Reference Include="ATAS.Indicators"><HintPath>$(ATAS_HOME)\ATAS.Indicators.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="OFT.Attributes"><HintPath>$(ATAS_HOME)\OFT.Attributes.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="OFT.Rendering"><HintPath>$(ATAS_HOME)\OFT.Rendering.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Utils.Common"><HintPath>$(ATAS_HOME)\Utils.Common.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+</Project>
