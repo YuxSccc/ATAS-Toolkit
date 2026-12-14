@@ -1,22 +1,25 @@
-# ATAS to MT5 Bridge
+# ATAS-Toolkit
 
-## Training plan CSV export
+ATAS 指标与工具集，涵盖手动复盘、训练统计、图表标注、行情导出、交易回顾和 MT5 桥接。各个指标可以单独安装。只做复盘或看盘时，无需启动 MT5 和桥接服务。
 
-The standalone `Training Plan Export V1` indicator exports final native Long/Short
-drawings after training. Its chart button opens a dialog for multiple time ranges,
-then finds entry-level touches and the first TP/SL touch within each range.
-It separates plan start from simulated entry time, retains pending and open plans,
-and leaves ambiguous outcomes blank. Range fields are omitted from the CSV.
-See [setup and calculation rules](docs/TRAINING_PLAN_EXPORT.md).
+## 按用途选择
 
-## GC/MGC drawing sync
+| 用途 | ATAS 中的名称 | 功能与文档 |
+| --- | --- | --- |
+| 手动复盘 | `Training Replay · 手动复盘` | [逐根推进、模拟下单、查看净值曲线，录制操作和语音并离线回看](docs/TRAINING_REPLAY.md) |
+| 训练统计 | `Training Plan Export V1` | [读取原生多空头寸，按时间段分析入场和止盈止损，导出 CSV](docs/TRAINING_PLAN_EXPORT.md) |
+| 跨品种画线 | `GC-MGC Drawing Sync V1` | [在 GC 上显示 MGC 的矩形和趋势线，跟随移动与删除](docs/GC_MGC_DRAWING_SYNC.md) |
+| 区域标注 | `Rectangle Age Labels · 区域年龄` | [在向右延伸的矩形旁显示距起点的时间](atas_zone_age/) |
+| 行情导出 | `AtasTradeExport` | [按价位导出足迹数据和 Level1 逐笔成交](docs/ATAS_TRADE_EXPORT.md) |
+| 交易回顾 | `Exness Trade Review` | [同步 Exness 成交，在对应图表上查看开平仓位置](docs/EXNESS_TRADE_REVIEW.md) |
 
-The standalone `GC-MGC Drawing Sync V1` indicator displays native MGC rectangles
-and trend lines on GC, including moves and deletions. Add it to both charts;
-Auto mode publishes on MGC and receives on GC. See
-[setup and diagnostics](docs/GC_MGC_DRAWING_SYNC.md).
+使用手动复盘时，统计和 CSV 导出已集成在复盘面板中。只需要分析 ATAS 原生多空头寸时，可以单独加载训练统计指标。
 
-## Automated demo test (ATAS order API)
+## ATAS → MT5 桥接
+
+[ATAS 探针](docs/ATAS_BRIDGE_PROBE.md) · [桥接设计](docs/BRIDGE_V2_DESIGN.md) · [模拟运行](docs/BRIDGE_V2_RUNTIME.md) · [实盘配置](docs/LIVE_BRIDGE_SETUP.md)
+
+### Automated demo test (ATAS order API)
 
 The test driver is a separate ATAS strategy, `AtasMt5TestDriver`.  It is not
 part of the live copy strategy and ships disabled.  When both explicit switches
@@ -35,7 +38,7 @@ report.  It deliberately does **not** enable MT5 execution.
 2. Start the bridge, but leave out `--enable-execution`:
 
    ```powershell
-   cd 'D:\VSCODE PROJECT\ATASTOMT5'
+   Set-Location (git rev-parse --show-toplevel)
    $env:PYTHONPATH = "$PWD\src"
    python -m atas_mt5_bridge.v2.live_service `
      --source-symbol GC --target-symbol XAUUSD --bridge-magic 26081001 `
@@ -75,8 +78,8 @@ in-progress test, post `{}` to `/v1/test/runs/<run-id>/abort`; an observed
 active test order is then cancelled. The test API binds
 only to `127.0.0.1` and is absent unless `--enable-test-control` is supplied.
 
-This repository contains a read-only ATAS integration probe and a safety-first
-ATAS-to-MT5 bridge core. It also includes a **guarded local MT5 EA boundary**:
+The bridge includes a read-only ATAS integration probe, the ATAS-to-MT5
+bridge core and a local MT5 EA. By default,
 both the bridge service and the EA start with execution disabled, so merely
 installing either component cannot send an order to a broker.
 
@@ -88,7 +91,7 @@ local simulator for either MT5 netting or hedging state modelling.
 
 The legacy target-net copy plugin has been removed.
 
-## Test the ATAS probe
+### Test the ATAS probe
 
 Build and install the probe as described in `docs/ATAS_BRIDGE_PROBE.md`. Start
 the local recorder before enabling the `AtasMt5BridgeProbe` chart strategy:
@@ -110,7 +113,7 @@ ATAS probe. See `docs/LIVE_BRIDGE_SETUP.md` for the deliberately gated MT5 EA
 installation, operation state machine, recovery protocol, and first-live-test
 checklist.
 
-## One-click live bridge startup
+### One-click live bridge startup
 
 The project root contains `start_bridge.cmd` (or `start_bridge.ps1`). It starts
 the current two-pair configuration without retyping the long command line:

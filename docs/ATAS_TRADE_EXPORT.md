@@ -8,7 +8,7 @@
 ## Build And Install
 
 ```powershell
-cd \\wsl.localhost\Ubuntu-22.04\home\yux\github\atastomt5\atas_trade_export
+Set-Location (Join-Path (git rev-parse --show-toplevel) 'atas_trade_export')
 $env:ATAS_HOME = "D:\ATAS Platform"
 dotnet build -c Release
 copy .\bin\Release\netstandard2.1\AtasTradeExportIndicator.dll "$env:APPDATA\ATAS\Indicators\AtasTradeExportIndicator.dll" -Force
