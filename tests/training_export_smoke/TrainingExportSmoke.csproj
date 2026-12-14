@@ -6,6 +6,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../atas_training_export/TrainingAnalysis.cs" Link="TrainingAnalysis.cs" />
+    <Compile Include="../../atas_training_export/TrainingStatistics.cs" Link="TrainingStatistics.cs" />
     <Compile Include="../../atas_training_export/TrainingCsv.cs" Link="TrainingCsv.cs" />
     <Compile Include="../../atas_training_export/NativePositionReader.cs" Link="NativePositionReader.cs" />
     <Compile Include="../drawing_sync_smoke/Fixtures.cs" Link="DrawingFixtures.cs" />

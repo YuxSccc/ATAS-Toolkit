@@ -5,7 +5,7 @@
     <Nullable>enable</Nullable>
     <AssemblyName>TrainingPlanExportV1</AssemblyName>
     <AssemblyVersion>1.0.0.0</AssemblyVersion>
-    <FileVersion>1.1.0.0</FileVersion>
+    <FileVersion>1.5.0.0</FileVersion>
     <ATAS_HOME Condition="'$(ATAS_HOME)' == ''">D:\ATAS Platform</ATAS_HOME>
   </PropertyGroup>
   <ItemGroup>

@@ -11,7 +11,7 @@ public static class NativePositionReader
 {
     private const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
 
-    public static IReadOnlyList<TrainingPlan> Capture(object chart)
+    internal static object ChartCore(object chart)
     {
         object? core = null;
         for (var type = chart.GetType(); type != null && core == null; type = type.BaseType)
@@ -21,15 +21,24 @@ public static class NativePositionReader
             core = field?.GetValue(chart);
         }
         core ??= Get(chart, "ChartCore");
-        if (core is null) throw new NotSupportedException("无法读取本版本 ATAS 图表对象。");
-        var data = Get(core, "Data") ?? throw new MissingMemberException("ChartCore.Data");
+        return core ?? throw new NotSupportedException("无法读取本版本 ATAS 图表对象。");
+    }
+
+    internal static IEnumerable ChartObjects(object data)
+    {
         var collection = Get(data, "DrawingObjects") ?? throw new MissingMemberException("ChartData.DrawingObjects");
         var instrument = Get(data, "Instrument") ?? throw new MissingMemberException("ChartData.Instrument");
         var method = collection.GetType().GetMethods(Flags).SingleOrDefault(x => x.Name == "GetAllObjects" &&
             x.GetParameters().Length == 1 && x.GetParameters()[0].ParameterType.IsInstanceOfType(instrument))
             ?? throw new MissingMethodException("GetAllObjects(instrument)");
-        var objects = (method.Invoke(collection, new[] { instrument }) as IEnumerable)?.Cast<object>().ToArray()
+        return method.Invoke(collection, new[] { instrument }) as IEnumerable
             ?? throw new InvalidOperationException("无法枚举绘图对象。");
+    }
+
+    public static IReadOnlyList<TrainingPlan> Capture(object chart)
+    {
+        var data = Get(ChartCore(chart), "Data") ?? throw new MissingMemberException("ChartCore.Data");
+        var objects = ChartObjects(data).Cast<object>().ToArray();
         var plans = new Dictionary<string, TrainingPlan>(StringComparer.Ordinal);
         foreach (var obj in objects)
         {
@@ -50,7 +59,7 @@ public static class NativePositionReader
         return Array.AsReadOnly(plans.Values.ToArray());
     }
 
-    private static object? Get(object instance, string name)
+    internal static object? Get(object instance, string name)
     {
         for (var type = instance.GetType(); type != null; type = type.BaseType)
         {

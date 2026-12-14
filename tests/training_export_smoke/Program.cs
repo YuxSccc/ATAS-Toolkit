@@ -51,6 +51,51 @@ Check(One(new[] { Bar(0, 100, 110, 90, 100), Bar(1, 100, 104, 99, 102) }).Status
 var sl = One(new[] { bars[0], Bar(1, 100, 101, 94, 95) });
 Check(sl.Status == TradeStatus.SL && sl.PnlTicks == -5 && sl.RMultiple == -1, "long SL uses planned level");
 var shortPlan = plan with { IsLong = false, StopPrice = 105, TargetPrice = 95 };
+var decision = Bar(0, 104, 110, 99, 100);
+var closes = new[] { decision, Bar(1, 100, 101, 94, 95) };
+var onClose = One(closes, shortPlan, offset: TrainingAnalysis.DecisionCloseOffset);
+Check(One(closes, shortPlan).Status == TradeStatus.AMBIGUOUS_ENTRY && onClose.Status == TradeStatus.TP &&
+    onClose.EntryTimeResolution == "decision_close_model" && onClose.EntryUtc == t.AddMinutes(1) &&
+    onClose.PlanStartUtc == onClose.EntryUtc && onClose.WaitingBars == 0 && onClose.TouchBar?.Index == 1 &&
+    onClose.ObservedBars == 1 && onClose.HoldingBars == 1 && onClose.MaeOhlcBoundTicks == 1,
+    "a short decided at the close ignores an ambiguous pre-entry spike and excursion on its left candle");
+var apparentStop = new[] { decision with { Open = 100 }, closes[1] };
+Check(One(apparentStop, shortPlan).Status == TradeStatus.SL &&
+    One(apparentStop, shortPlan, offset: 1).Status == TradeStatus.TP,
+    "the legacy apparent same-bar stop is not used for an order decided at the close");
+Check(One(new[] { Bar(0, 100, 111, 90, 100), Bar(1, 102, 107, 101, 105) }, offset: 1) is
+    { Status: TradeStatus.TP, ObservedBars: 1, MaeOhlcBoundTicks: 0 },
+    "a long at the close does not require retrading that price or reuse the decision extremes");
+Check(One(new[] { decision, Bar(1, 106, 108, 106, 107) }, shortPlan, offset: 1) is
+    { Status: TradeStatus.SL, ExitPrice: 106, ExitTimeResolution: "bar_open_model" },
+    "the first following open can gap beyond a close entry stop");
+Check(One(new[] { decision, Bar(1, 102, 108, 91, 101) }, offset: 1).Status == TradeStatus.AMBIGUOUS_BOTH,
+    "a genuine next-bar double touch stays ambiguous");
+var orderDecision = Bar(0, 100, 106, 91, 102);
+var waiting = One(new[] { orderDecision, Bar(1, 102, 106, 101, 105) }, offset: 1);
+Check(waiting is { Status: TradeStatus.PENDING, EntryUtc: null, WaitingBars: null, ObservedBars: 1 },
+    "a non-close resting order ignores a pre-decision entry touch and target before fill");
+var fillLater = One(new[] { orderDecision, Bar(1, 102, 103, 101, 101), Bar(2, 100, 106, 99, 106) }, offset: 1);
+Check(fillLater.Status == TradeStatus.TP && fillLater.WaitingBars == 1 &&
+    fillLater.EntryUtc == t.AddMinutes(2) && fillLater.PlanStartUtc == t.AddMinutes(1),
+    "resting orders measure waiting from the decision close to the actual later entry");
+Check(One(new[] { decision }, shortPlan, TrainingWindow.AllLoaded(new[] { decision }), 1) is
+    { Status: TradeStatus.OPEN, ObservedBars: 0, Coverage: "range_end_reached" } &&
+    One(new[] { orderDecision }, offset: 1).Status == TradeStatus.PENDING,
+    "a valid final decision is retained even when there is no later bar");
+Check(One(new[] { decision with { Complete = false } }, offset: 1) is
+    { Status: TradeStatus.PENDING, EntryUtc: null, Coverage: "decision_bar_incomplete" },
+    "a forming decision cannot fill at its provisional close");
+Check(One(closes, shortPlan, window with { EndUtc = decision.CloseUtc }, 1) is { Status: TradeStatus.OPEN, ObservedBars: 0 } &&
+    TrainingAnalysis.Run(new[] { shortPlan }, closes, new[] { window with { EndUtc = decision.CloseUtc.AddTicks(-1) } }, 1, 1, false, false).Rows.Count == 0,
+    "window membership follows decision time, with no reads of later bars past the cutoff");
+var afterBreak = new[] { decision, Bar(60, 99, 99, 94, 94) };
+var entire = TrainingWindow.AllLoaded(afterBreak);
+Check(entire.StartUtc == t && entire.EndUtc == t.AddMinutes(61) && One(afterBreak, shortPlan, entire, 1).PlanStartUtc == decision.CloseUtc,
+    "the entire loaded interval includes gaps and preserves the pre-break decision timestamp");
+Check(TrainingWindow.AllLoaded(bars).EndUtc == t.AddMinutes(4) &&
+    TrainingWindow.AllLoaded(bars.Take(2).ToArray()).EndUtc == t.AddMinutes(2),
+    "the default time range is recomputed from each new chart snapshot");
 Check(One(new[] { bars[0], Bar(1, 100, 101, 94, 95) }, shortPlan).Status == TradeStatus.TP, "short TP reverses price direction");
 Check(One(new[] { bars[0], Bar(1, 100, 106, 99, 105) }, shortPlan).Status == TradeStatus.SL, "short SL reverses price direction");
 var ambiguous = One(new[] { bars[0], Bar(1, 100, 106, 94, 100) });
@@ -141,6 +186,73 @@ Check(One(new[] { Bar(0, 102, 106, 99, 101) }, shortPlan).Status == TradeStatus.
     "short stop/target that may predate fill remain ambiguous");
 Check(One(new[] { Bar(0, 102, 103, 101, 102), Bar(1, 98, 99, 97, 98) }).Status == TradeStatus.PENDING,
     "strict touch model does not guess fills when gap skips the entry level");
+
+// A possible exit at entry and an open position must give the same payoff before
+// we can include the trade. Deliberately stop at the FIRST later touch.
+var possibleUpper = Bar(0, 106, 107, 99, 100);
+var possibleLower = Bar(0, 94, 101, 93, 100);
+var quiet = Bar(1, 100, 104, 96, 99);
+var upper = Bar(2, 99, 105, 98, 102);
+var lower = Bar(2, 99, 101, 95, 98);
+var confirmed = One(new[] { possibleUpper, quiet, upper, Bar(3, 102, 103, 92, 94) });
+Check(confirmed is { Status: TradeStatus.TP, ConfirmedLater: true, HoldingBars: null, PnlTicks: 5, RMultiple: 1,
+    ObservedBars: 3 } && confirmed.ExitUtc == upper.CloseUtc && confirmed.TouchBar == possibleUpper,
+    "a repeated target settles once at the latest possible exit and preserves the earlier candidate");
+Check(One(new[] { possibleLower, quiet, lower }) is { Status: TradeStatus.SL, ConfirmedLater: true, RMultiple: -1 } &&
+    One(new[] { possibleLower, quiet, lower }, shortPlan) is { Status: TradeStatus.TP, ConfirmedLater: true, PnlTicks: 5 } &&
+    One(new[] { possibleUpper, quiet, upper }, shortPlan) is { Status: TradeStatus.SL, ConfirmedLater: true, PnlTicks: -5 },
+    "the same two-path rule handles long and short wins and losses");
+var conflict = One(new[] { possibleUpper, quiet, lower, Bar(3, 98, 106, 97, 105) });
+Check(conflict is { Status: TradeStatus.AMBIGUOUS_ENTRY, ExitUtc: null, PnlTicks: null, ObservedBars: 3 } &&
+    conflict.TouchBar == possibleUpper && conflict.ObservedUntilUtc == lower.CloseUtc &&
+    One(new[] { possibleLower, quiet, upper }, shortPlan).Status == TradeStatus.AMBIGUOUS_ENTRY,
+    "opposite first exit keeps both paths possible even if a matching exit follows later");
+Check(One(new[] { possibleUpper, quiet, Bar(2, 100, 106, 94, 101) }) is
+    { Status: TradeStatus.AMBIGUOUS_BOTH, PnlTicks: null, TouchBar: { Index: 2 } },
+    "a double touch after an uncertain entry never becomes a win or loss");
+Check(One(new[] { possibleUpper, quiet, upper }, w: window with { EndUtc = quiet.CloseUtc }) is
+    { Status: TradeStatus.AMBIGUOUS_ENTRY, ObservedBars: 2, Coverage: "range_end_reached" } &&
+    One(new[] { possibleUpper, quiet, upper with { Complete = false } }) is
+    { Status: TradeStatus.AMBIGUOUS_ENTRY, ObservedBars: 2, Coverage: "forming_bar_excluded" } &&
+    One(new[] { possibleUpper, quiet, upper }, w: window with { EndUtc = upper.CloseUtc.AddTicks(-1) }) is
+    { Status: TradeStatus.AMBIGUOUS_ENTRY, ObservedBars: 2, Coverage: "partial_end_bar_excluded" },
+    "deferred exits cannot see past the training cutoff or use an unfinished bar");
+var repeatGap = One(new[] { possibleUpper, Bar(1, 107, 109, 106, 108) });
+Check(repeatGap is { Status: TradeStatus.TP, ConfirmedLater: true, ExitPrice: 105 } &&
+    repeatGap.ExitUtc == possibleUpper.CloseUtc &&
+    One(new[] { possibleLower, Bar(1, 95, 97, 93, 96) }) is { Status: TradeStatus.SL, ExitPrice: 95 } &&
+    One(new[] { possibleLower, Bar(1, 93, 94, 92, 93) }) is
+    { Status: TradeStatus.AMBIGUOUS_ENTRY, ExitPrice: null, RMultiple: null },
+    "a repeat target gap respects the limit while different possible stop prices are not collapsed");
+Check(One(new[] { possibleUpper with { Close = 105 }, lower }) is
+    { Status: TradeStatus.TP, ConfirmedLater: false, HoldingBars: 0 } &&
+    One(new[] { Bar(0, 103, 104, 94, 101), upper }) is
+    { Status: TradeStatus.SL, ConfirmedLater: false, HoldingBars: 0 },
+    "a provable open-entry-exit or entry-close path settles immediately, ignoring later reversals");
+
+// M5 examples under the default close-decision rule. The extreme above the
+// target on the fill candle can precede the long entry in each case.
+TrainingResult GcLong(decimal entry, decimal stop, decimal target, TrainingBar fill, TrainingBar follow)
+{
+    var order = plan with { EntryPrice = entry, StopPrice = stop, TargetPrice = target };
+    var prior = Bar(0, fill.Open, fill.Open, fill.Open, fill.Open);
+    var data = new[] { prior, fill, follow }.Select((bar, i) => bar with
+        { Index = i, OpenUtc = t.AddMinutes(5 * i), CloseUtc = t.AddMinutes(5 * (i + 1)) }).ToArray();
+    return TrainingAnalysis.Run([order], data, [TrainingWindow.AllLoaded(data)],
+        TrainingAnalysis.DecisionCloseOffset, .1m, false, false).Rows.Single();
+}
+var firstLong = GcLong(3916m, 3910.5m, 3918.5m,
+    Bar(1, 3919.1m, 3920m, 3915.1m, 3915.7m), Bar(2, 3916m, 3921.1m, 3915.4m, 3916.1m));
+var secondLong = GcLong(3899.5m, 3897.5m, 3901.5m,
+    Bar(1, 3901.7m, 3903.6m, 3899m, 3899.3m), Bar(2, 3899.4m, 3903.4m, 3898.1m, 3901.9m));
+var thirdLong = GcLong(3891m, 3887.3m, 3894.5m,
+    Bar(1, 3894.8m, 3895.2m, 3887.4m, 3891m), Bar(2, 3889.8m, 3889.8m, 3886.6m, 3887.9m));
+Check(firstLong is { Status: TradeStatus.TP, PnlTicks: 25, ConfirmedLater: true } &&
+    secondLong is { Status: TradeStatus.TP, PnlTicks: 20, ConfirmedLater: true } &&
+    thirdLong is { Status: TradeStatus.AMBIGUOUS_ENTRY, PnlTicks: null } &&
+    Statistics(firstLong, secondLong, thirdLong) is
+        { Total.Wins: 2, Total.Closed: 2, ConfirmedLater: 2, AmbiguousEntry: 1 },
+    "GC M5 resting longs include the two repeat targets but leave the reversal out of realized returns");
 var cutoffStart = plan with { LeftUtc = t.AddMinutes(2) };
 Check(One(bars, cutoffStart, window with { EndUtc = t.AddMinutes(2) }).Status == TradeStatus.PENDING,
     "plan starting at inclusive range end retained without using future candle");
@@ -187,14 +299,18 @@ string[] ParseCsvRow(string line)
     fields.Add(field.ToString());
     return fields.ToArray();
 }
-var exportContext = new ExportContext("GCZ6", "TimeFrame", "M1", 1, 8, 0, t.AddDays(1));
+var exportContext = new ExportContext("GCZ6", "TimeFrame", "M1", 1, -5, 0, t.AddHours(7).AddTicks(1234000));
+var bad = One(bars, plan with { StopPrice = 102 });
+var csvResults = new[] { open, tp, ambiguous, gapStop, pending, delayed, uncertainEntry, bad,
+    One(bars.Take(2).ToArray()), forming, One(bars, w: window with { EndUtc = t.AddMinutes(2.5) }),
+    One(bars, cutoffStart, window with { EndUtc = t.AddMinutes(2) }), confirmed, conflict };
 var originalCulture = CultureInfo.CurrentCulture;
 string csv;
 try
 {
     CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("de-DE");
     using var writer = new StringWriter();
-    TrainingCsv.Write(writer, exportContext with { Instrument = "GC,\"测试\"" }, new[] { open, tp, ambiguous, gapStop, pending, delayed, uncertainEntry });
+    TrainingCsv.Write(writer, exportContext with { Instrument = "GC,\"测试\"" }, csvResults);
     csv = writer.ToString();
 }
 finally { CultureInfo.CurrentCulture = originalCulture; }
@@ -202,22 +318,96 @@ var lines = csv.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntr
 var headers = ParseCsvRow(lines[0]);
 Dictionary<string, string> CsvRow(int i) => headers.Zip(ParseCsvRow(lines[i])).ToDictionary(x => x.First, x => x.Second);
 var openRow = CsvRow(1);
-Check(lines.Length == 8 && lines.Skip(1).All(x => ParseCsvRow(x).Length == headers.Length), "CSV rows match full schema");
+Check(lines.Length == csvResults.Length + 1 && lines.Skip(1).All(x => ParseCsvRow(x).Length == headers.Length), "CSV rows match full schema");
 Check(openRow["instrument"] == "GC,\"测试\"" && openRow["stop_price"] == "95" && openRow["target_price"] == "105", "CSV escaping and planned TP/SL preserved for OPEN");
 Check(headers.All(x => !x.StartsWith("range_", StringComparison.Ordinal)), "export window labels and boundaries omitted from CSV");
-Check(new[] { "exit_reason", "exit_time_utc", "exit_price", "holding_seconds", "holding_bars", "pnl_ticks_gross", "r_multiple_gross" }
+Check(new[] { "exit_reason", "exit_time_utc8", "exit_price", "holding_seconds", "holding_bars", "pnl_ticks_gross", "r_multiple_gross" }
     .All(key => openRow[key] == ""), "all realized OPEN fields remain truly blank");
-Check(CsvRow(2)["entry_time_utc"] == "2026-11-07T09:00:00.0000000Z" && CsvRow(2)["entry_time_chart"] == "2026-11-07 17:00:00.0000000" &&
-    CsvRow(2)["holding_seconds"] == "180", "UTC/chart timestamps and elapsed seconds exported explicitly");
-Check(CsvRow(3)["exit_reason"] == "" && CsvRow(3)["first_touch_bar_open_utc"] != "" && CsvRow(3)["pnl_ticks_gross"] == "",
+var timeFields = new Dictionary<string, string>
+{
+    ["plan_start_time_utc8"] = "2026-11-07 17:00:00", ["entry_time_utc8"] = "2026-11-07 17:00:00",
+    ["entry_bar_open_utc8"] = "2026-11-07 17:00:00", ["entry_bar_close_utc8"] = "2026-11-07 17:01:00",
+    ["exit_time_utc8"] = "2026-11-07 17:03:00", ["first_touch_bar_open_utc8"] = "2026-11-07 17:02:00",
+    ["first_touch_bar_close_utc8"] = "2026-11-07 17:03:00", ["observed_until_utc8"] = "2026-11-07 17:03:00",
+    ["visual_left_utc8"] = "2026-11-07 17:00:00", ["visual_right_utc8"] = "2026-11-07 17:01:00",
+    ["captured_utc8"] = "2026-11-08 00:00:00.1234"
+};
+var tpRow = CsvRow(2);
+using (var writer = new StringWriter())
+{
+    TrainingCsv.Write(writer, exportContext with { EntryOffsetBars = 1 }, new[] { onClose, fillLater });
+    var records = writer.ToString().Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries).Skip(1)
+        .Select(line => headers.Zip(ParseCsvRow(line)).ToDictionary(pair => pair.First, pair => pair.Second)).ToArray();
+    Check(records[0]["visual_left_utc8"] == "2026-11-07 17:00:00" && records[0]["plan_start_time_utc8"] == "2026-11-07 17:01:00" &&
+        records[0]["entry_time_utc8"] == "2026-11-07 17:01:00" && records[0]["entry_time_resolution"] == "decision_close_model" &&
+        records[0]["waiting_bars"] == "0" && records[0]["waiting_seconds"] == "0" && records[0]["holding_seconds"] == "60" &&
+        records[0]["entry_offset_bars"] == "1" && records[1]["waiting_bars"] == "1" && records[1]["waiting_seconds"] == "60",
+        "CSV keeps the original visual anchor and exports the close decision, fill and wait separately");
+}
+Check(timeFields.All(field => tpRow[field.Key] == field.Value) && tpRow["holding_seconds"] == "180",
+    "all timestamps use Beijing time regardless of chart offset, with midnight carry and no change to durations");
+Check(headers.All(h => !h.EndsWith("_utc") && !h.EndsWith("_chart") && h != "chart_utc_offset_hours") &&
+    TrainingTime.FileStamp(exportContext.CapturedUtc) == "20261108_000000", "filename follows UTC+8, no conflicting time columns");
+using (var writer = new StringWriter())
+{
+    TrainingCsv.Write(writer, exportContext with { Instrument = "GC,\"测试\"", ChartUtcOffsetHours = 8 }, csvResults);
+    Check(csv == writer.ToString(), "UTC+8 chart does not receive a second offset");
+}
+Check(CsvRow(3)["exit_reason"] == "" && CsvRow(3)["first_touch_bar_open_utc8"] == "2026-11-07 17:01:00" && CsvRow(3)["pnl_ticks_gross"] == "",
     "ambiguous first-touch bar retained without fabricated exit");
 Check(CsvRow(4)["pnl_ticks_gross"] == "-6", "negative numeric values preserved as numbers");
-Check(CsvRow(5)["plan_start_time_utc"] != "" && new[] { "entry_time_utc", "entry_time_resolution", "entry_bar_open_utc", "waiting_seconds", "waiting_bars",
-    "exit_time_utc", "pnl_ticks_gross" }.All(key => CsvRow(5)[key] == ""), "pending CSV retains plan but blanks actual entry and exit fields");
-Check(CsvRow(6)["plan_start_time_utc"] == "2026-11-07T09:00:00.0000000Z" && CsvRow(6)["entry_bar_open_utc"] == "2026-11-07T10:00:00.0000000Z" &&
+Check(CsvRow(5)["plan_start_time_utc8"] != "" && new[] { "entry_time_utc8", "entry_time_resolution", "entry_bar_open_utc8", "waiting_seconds", "waiting_bars",
+    "exit_time_utc8", "pnl_ticks_gross" }.All(key => CsvRow(5)[key] == ""), "pending CSV retains plan but blanks actual entry and exit fields");
+Check(CsvRow(6)["plan_start_time_utc8"] == "2026-11-07 17:00:00" && CsvRow(6)["entry_bar_open_utc8"] == "2026-11-07 18:00:00" &&
     CsvRow(6)["waiting_bars"] == "60" && CsvRow(6)["waiting_seconds"] == "3660", "CSV separates plan start, entry candle and estimated wait");
-Check(CsvRow(7)["status"] == "AMBIGUOUS_ENTRY" && CsvRow(7)["exit_time_utc"] == "" && CsvRow(7)["holding_seconds"] == "",
+Check(CsvRow(7)["status"] == "AMBIGUOUS_ENTRY" && CsvRow(7)["exit_time_utc8"] == "" && CsvRow(7)["holding_seconds"] == "",
     "ambiguous entry ordering exported as independent status with blank realized fields");
+var confirmedRow = CsvRow(13);
+Check(confirmedRow["exit_time_resolution"] == "confirmation_upper_bound" &&
+    confirmedRow["first_touch_bar_open_utc8"] == "2026-11-07 17:00:00" &&
+    confirmedRow["exit_time_utc8"] == "2026-11-07 17:03:00" && confirmedRow["holding_seconds"] == "" &&
+    confirmedRow["holding_bars"] == "" && confirmedRow["exit_reason"] == "TP" && confirmedRow["pnl_ticks_gross"] == "5" &&
+    CsvRow(14)["exclusion_reason"].Contains("随后先止损") && CsvRow(14)["pnl_ticks_gross"] == "",
+    "CSV distinguishes confirmed payoff with unknown holding time from a real conflict");
+var exported = Enumerable.Range(1, csvResults.Length).Select(CsvRow).ToArray();
+Check(exported.All(r => r["status"] is "TP" or "SL"
+        ? r["included_in_stats"] == "1" && r["exclusion_reason"] == ""
+        : r["included_in_stats"] == "0" && r["exclusion_reason"] != "") &&
+    exported.Count(r => r["included_in_stats"] == "1") == Statistics(csvResults).Total.Closed,
+    "CSV inclusion flag and exclusion reasons agree with the statistics window");
+Check(CsvRow(3)["exclusion_reason"].Contains("同根") && CsvRow(7)["exclusion_reason"].Contains("入场") &&
+    CsvRow(8)["exclusion_reason"].Contains("无效") && CsvRow(9)["exclusion_reason"].Contains("历史未加载") &&
+    CsvRow(10)["exclusion_reason"].Contains("尚未收盘") && CsvRow(11)["exclusion_reason"].Contains("跨过区间") &&
+    CsvRow(12)["exclusion_reason"].Contains("没有可检查"), "review distinguishes ambiguous outcomes and data cutoffs");
+
+// Use the evaluator's realized R, including jump losses. Drawings may settle out of plan order.
+var shortWin = One(new[] { bars[0], Bar(1, 100, 101, 89, 90) }, shortPlan with { TargetPrice = 90 });
+TrainingStatistics Statistics(params TrainingResult[] outcomes) =>
+    TrainingStatistics.Calculate(new AnalysisReport(outcomes, outcomes.Length + 3, 2, 1));
+var stats = Statistics(shortWin, sl, pending, open, ambiguous, uncertainEntry, bad);
+Check(stats.Total.Plans == 7 && stats.Total.Closed == 2 && stats.Long.Plans == 6 && stats.Long.Closed == 1 &&
+    stats.Short.Closed == 1 && stats.Short.Wins == 1 && stats.Long.Losses == 1, "direction table separates planned from settled trades");
+Check(stats.Pending == 1 && stats.Open == 1 && stats.AmbiguousBoth == 1 && stats.AmbiguousEntry == 1 &&
+    stats.Invalid == 1 && stats.MissingHistory == 1, "unresolved statuses and missing anchors remain visible outside realized metrics");
+Check(stats.Total.TotalR == 1 && stats.Total.WinRate == .5m && stats.Total.PayoffRatio == 2 && stats.Total.AverageR == .5m &&
+    Math.Abs(stats.Total.TradeSharpe!.Value - 0.2357022604) < 1e-9, "per-trade payoff and sample Sharpe use independent R outcomes");
+Check(stats.Curve.Count == 2 && stats.EndValue == 1.01m && stats.Curve[^1].Closed == 2 && stats.MaxDrawdown == 0 &&
+    stats.Curve.SequenceEqual(Statistics(sl, shortWin).Curve), "same-time settlement is independent of drawing order");
+var staggered = Statistics(sl with { ExitUtc = t.AddMinutes(3) }, shortWin);
+Check(staggered.Curve[0].Value == 1 && staggered.Curve[1].Value == 1.02m && staggered.EndValue == 1.01m &&
+    staggered.MaxDrawdown == .01m / 1.02m, "equity follows exits and drawdown uses the preceding realized peak");
+var firstLoss = Statistics(gapStop);
+Check(firstLoss.EndValue == .988m && firstLoss.MaxDrawdown == .012m && firstLoss.Total.TradeSharpe == null &&
+    firstLoss.Total.PayoffRatio == null && firstLoss.Total.WinRate == 0, "gap slippage included and first loss draws down from initial equity");
+Check(Statistics(tp, tp).Total is { PayoffRatio: null, TradeSharpe: null, WinRate: 1 },
+    "no losses or no variance yields unavailable ratios");
+var noClosed = Statistics(pending, open, ambiguous);
+Check(Statistics(One(bars.Take(2).ToArray()), open, forming).IncompleteHistory == 1,
+    "incomplete loaded history warning excludes forming bars and fully observed open plans");
+Check(noClosed.Curve.Count == 1 && noClosed.Total is { Closed: 0, WinRate: null, AverageR: null, TradeSharpe: null } &&
+    TrainingStatistics.Calculate(filtered).Total.Plans == filtered.Rows.Count, "empty preview and range/selection filters follow analysis report");
+var several = Statistics(shortWin, tp, gapStop);
+Check(several.Total.PayoffRatio == 1.25m && several.EndValue == 1.018m, "payoff compares average win with average loss");
 
 if (args.Length > 0)
 {
