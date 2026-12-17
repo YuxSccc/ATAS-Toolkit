@@ -10,11 +10,22 @@ using OFT.Rendering.Tools;
 
 namespace TrainingPlanExport;
 
+internal readonly record struct PlanFillAlpha(int Normal, int Focus, int Cancelled);
+
 public sealed partial class TrainingReplayIndicator
 {
+    private PlanFillAlpha PlanAlpha
+    {
+        get
+        {
+            int alpha = (255 * (100 - Math.Clamp(PlanTransparency, 0, 100)) + 50) / 100;
+            return new(alpha, Math.Min(255, alpha * 2), (alpha + 1) / 3);
+        }
+    }
+
     private sealed record Button(Rectangle Box, ActionId Action, bool Enabled);
     private sealed record Handle(Rectangle Box, TrainingPlan Plan, PriceHandle Kind);
-    private sealed record PlanBody(Rectangle Box, TrainingPlan Plan);
+    private sealed record PlanBody(Rectangle Box, TrainingPlan Plan, string? Result = null);
     private sealed record HitMap(Rectangle Area, Rectangle Panel, List<Button> Buttons, List<Handle> Handles,
         List<PlanBody> Bodies)
     {
@@ -52,6 +63,7 @@ public sealed partial class TrainingReplayIndicator
         }
         try
         {
+            UpdateReviewListener();
             if (!Prepare(chart))
             {
                 StopRecording("invalid_chart");
@@ -60,7 +72,14 @@ public sealed partial class TrainingReplayIndicator
                     area.Left + 15, area.Bottom - 35);
                 return;
             }
-            if (_book.Active) Mask(context, area, chart);
+            if (RenderRequestedReview(context, area, chart)) return;
+            if (DedicatedReview)
+            {
+                Volatile.Write(ref _view, null);
+                return;
+            }
+            if (_book.Active) Mask(context, area, chart, _cut);
+            ScheduleOutcomes();
             var handles = new List<Handle>();
             var bodies = new List<PlanBody>();
             if (_store != null) DrawPlans(context, area, chart, handles, bodies);
@@ -78,17 +97,20 @@ public sealed partial class TrainingReplayIndicator
         }
     }
 
-    private void Mask(RenderContext context, Rectangle area, IChart chart)
+    private int MaskStart(Rectangle area, IChart chart, int cut)
     {
         var pane = chart.PriceChartContainer;
-        int x;
-        if (_cut < pane.FirstVisibleBarNumber || _cut < 0) x = area.Left;
-        else if (_cut > pane.LastVisibleBarNumber) return;
-        else if (_cut < pane.LastVisibleBarNumber && _cut + 1 < CurrentBar)
-            x = pane.GetXByBar(_cut + 1, true);
-        else
-            x = pane.GetXByBar(_cut, true) + Math.Max(1, (int)Math.Round(pane.BarsWidth + pane.BarSpacing));
-        x = Math.Max(area.Left, x);
+        if (cut < pane.FirstVisibleBarNumber || cut < 0) return area.Left;
+        if (cut > pane.LastVisibleBarNumber) return area.Right;
+        int x = cut < pane.LastVisibleBarNumber && cut + 1 < CurrentBar
+            ? pane.GetXByBar(cut + 1, true)
+            : pane.GetXByBar(cut, true) + Math.Max(1, (int)Math.Round(pane.BarsWidth + pane.BarSpacing));
+        return Math.Clamp(x, area.Left, area.Right);
+    }
+
+    private void Mask(RenderContext context, Rectangle area, IChart chart, int cut)
+    {
+        int x = MaskStart(area, chart, cut);
         if (x >= area.Right) return;
         context.FillRectangle(Color.FromArgb(255, chart.ColorsStore.BaseBackgroundColor),
             Rectangle.FromLTRB(x, area.Top, area.Right, area.Bottom));
@@ -106,6 +128,8 @@ public sealed partial class TrainingReplayIndicator
         if (_book.Active && _cut < 0) return;
         if (_book.Active && _cut < last) lastTime = StartAt(_cut);
         var stride = Math.Max(1, (double)(pane.BarsWidth + pane.BarSpacing));
+        var fill = PlanAlpha;
+        var outcomes = VisibleOutcomes();
         var clip = ctx.ClipBounds;
         ctx.SetClip(area);
         try
@@ -114,7 +138,8 @@ public sealed partial class TrainingReplayIndicator
             var hover = !chart.MouseLocationInfo.IsMouseLeave && area.Contains(pos) && _tool == Tool.Normal;
             TrainingPlan? selected = null;
             TrainingPlan? hovered = null;
-            foreach (var p in _book.Plans)
+            // Keep the start-picker guide and the future mask independent of the plan layer.
+            foreach (var p in HidePlans ? Array.Empty<TrainingPlan>() : _book.Plans)
             {
                 if (p.LeftUtc < firstTime || p.LeftUtc > lastTime) continue;
                 var plan = p.Id == _selected ? _preview ?? p : p;
@@ -128,9 +153,14 @@ public sealed partial class TrainingReplayIndicator
                 int right = Math.Min(area.Right, x + Math.Max(8, (int)Math.Round(width * stride)));
                 if (right <= area.Left || x >= area.Right) continue;
                 int target = pane.GetYByPrice(plan.TargetPrice, false), stop = pane.GetYByPrice(plan.StopPrice, false);
+                string? result = _preview?.Id == plan.Id || IsCancelled(plan) ? null : outcomes?.GetValueOrDefault(plan.Id);
+                // Clip the selectable body as well as the fill and the handles.
+                // A hidden level must not intercept a click on the chart below.
+                if (result == "TP") stop = pane.GetYByPrice(plan.EntryPrice, false);
+                if (result == "SL") target = pane.GetYByPrice(plan.EntryPrice, false);
                 var box = Rectangle.Intersect(area, Rectangle.FromLTRB(x, Math.Min(target, stop) - 4, right, Math.Max(target, stop) + 5));
                 if (box.IsEmpty) continue;
-                bodies.Add(new PlanBody(box, plan));
+                bodies.Add(new PlanBody(box, plan, result));
                 if (plan.Id == _selected) selected = plan;
                 if (hover && box.Contains(pos)) hovered = plan;
             }
@@ -166,11 +196,15 @@ public sealed partial class TrainingReplayIndicator
             int target = pane.GetYByPrice(p.TargetPrice, false);
             int stop = pane.GetYByPrice(p.StopPrice, false);
             var cancelled = IsCancelled(p);
-            int alpha = cancelled ? 12 : focus ? 60 : 33;
-            ctx.FillRectangle(Color.FromArgb(alpha, 17, 165, 138),
-                Rectangle.FromLTRB(x, Math.Min(entry, target), right, Math.Max(entry, target) + 1));
-            ctx.FillRectangle(Color.FromArgb(alpha, 210, 74, 74),
-                Rectangle.FromLTRB(x, Math.Min(entry, stop), right, Math.Max(entry, stop) + 1));
+            bool showProfit = body.Result != "SL", showRisk = body.Result != "TP";
+            int alpha = cancelled ? fill.Cancelled : focus ? fill.Focus : fill.Normal;
+            if (alpha > 0)
+            {
+                if (showProfit) ctx.FillRectangle(Color.FromArgb(alpha, 17, 165, 138),
+                        Rectangle.FromLTRB(x, Math.Min(entry, target), right, Math.Max(entry, target) + 1));
+                if (showRisk) ctx.FillRectangle(Color.FromArgb(alpha, 210, 74, 74),
+                        Rectangle.FromLTRB(x, Math.Min(entry, stop), right, Math.Max(entry, stop) + 1));
+            }
             void Level(int y, PriceHandle kind, RenderPen pen)
             {
                 if (y < area.Top || y >= area.Bottom) return;
@@ -181,19 +215,24 @@ public sealed partial class TrainingReplayIndicator
                         new Rectangle(right - 6, y - 3, 7, 7));
                 handles.Add(new Handle(Rectangle.FromLTRB(Math.Max(x, area.Left), y - 4, right, y + 5), p, kind));
             }
-            Level(target, PriceHandle.Target, ProfitLine);
-            Level(stop, PriceHandle.Stop, RiskLine);
+            if (showProfit) Level(target, PriceHandle.Target, ProfitLine);
+            if (showRisk) Level(stop, PriceHandle.Stop, RiskLine);
             Level(entry, PriceHandle.Entry, EntryLine);
             if (!focus) return;
             var distances = ReplayRules.Distances(p, _session!.Tick);
             string side = p.IsLong ? "多" : "空";
-            var state = cancelled ? "已撤单" : $"{side} · {distances.Ratio:0.00}R";
-            var labels = new[] {
-                (y:target, text:$"止盈 +{distances.Reward:0.##} ticks", color:Green),
-                (y:entry, text:$"{state} · {(p.LeftUtc + _session.Period).AddHours(8):HH:mm}", color:Blue),
-                (y:stop, text:$"止损 −{distances.Risk:0.##} ticks", color:Red)
+            var state = cancelled ? "已撤单" : body.Result switch
+            {
+                "TP" => $"{side} · 已止盈",
+                "SL" => $"{side} · 已止损",
+                _ => $"{side} · {distances.Ratio:0.00}R"
             };
-            var ordered = labels.Where(a => a.y >= area.Top && a.y < area.Bottom).OrderBy(a => a.y).ToArray();
+            var labels = new[] {
+                (y:target, text:$"止盈 +{distances.Reward:0.##} ticks", color:Green, show:showProfit),
+                (y:entry, text:$"{state} · {(p.LeftUtc + _session.Period).AddHours(8):HH:mm}", color:Blue, show:true),
+                (y:stop, text:$"止损 −{distances.Risk:0.##} ticks", color:Red, show:showRisk)
+            };
+            var ordered = labels.Where(a => a.show && a.y >= area.Top && a.y < area.Bottom).OrderBy(a => a.y).ToArray();
             int gap = ctx.MeasureString("止盈 20 ticks", _font).Height + 6;
             int previous = area.Top - gap / 2;
             for (int i = 0; i < ordered.Length; i++)
@@ -229,8 +268,9 @@ public sealed partial class TrainingReplayIndicator
         int w = Math.Min(area.Width - 16, Math.Max(354, unit.Width * 13));
         int step = h + 4;
         var rec = _recording;
-        bool small = _folded || area.Width < 340 || area.Height < step * (active ? 5 : 3) + 30;
-        int rows = small ? 1 : active ? 5 : 3;
+        int rows = !active ? 3 : rec == null ? 4 : 5;
+        bool small = _folded || area.Width < 340 || area.Height < step * rows + 30;
+        if (small) rows = 1;
         if (small) w = Math.Min(w, active ? rec != null ? 320 : 202 : 104);
         var panel = new Rectangle(area.Left + 8, area.Bottom - 8 - step * rows - 8, w, step * rows + 8);
         if (w < 86 || panel.Top < area.Top) { Volatile.Write(ref _view, null); return; }
@@ -264,59 +304,48 @@ public sealed partial class TrainingReplayIndicator
             }
             if (showRec && rec != null)
             {
-                ButtonAt(0, n - 2, n - 1, n, rec.Paused ? rec.WithAudio ? "续＋麦" : "续录" :
-                    rec.WithAudio ? rec.AudioStatus : "暂停", ActionId.PauseRecord, rec.Paused ? Green : Red);
+                ButtonAt(0, n - 2, n - 1, n, rec.Paused ? "续＋麦" : rec.AudioStatus,
+                    ActionId.PauseRecord, rec.Paused ? Green : Red);
                 ButtonAt(0, n - 1, n, n, "停录", ActionId.EndRecord, Red);
             }
         }
         else
         {
             string stamp = active && _cut >= 0 ? EndAt(_cut).AddHours(8).ToString("MM-dd HH:mm") : "";
-            Label(0, active ? _cut < 0 ? "回放早于已加载历史" : $"模拟  {stamp}   ·   {_cut+1}/{_last+1}" : "手动复盘    ·    北京时间", width * 4 / 5, Ink);
-            ButtonAt(0, 4, 5, 5, "收起", ActionId.Fold, Slate);
+            Label(0, active ? _cut < 0 ? "回放早于已加载历史" : $"模拟  {stamp}   ·   {_cut+1}/{_last+1}" : "手动复盘    ·    北京时间", width * 5 / 8, Ink);
+            ButtonAt(0, 5, 7, 8, "只看结果", ActionId.ResultsOnly,
+                ShowResultsOnly ? Blue : Slate, !HidePlans && _store != null && _preview == null);
+            ButtonAt(0, 7, 8, 8, "收起", ActionId.Fold, Slate);
             bool ready = _store != null && _last >= 0;
             bool busy = _reportBusy != 0;
             if (!active)
             {
                 bool resume = ready && string.IsNullOrWhiteSpace(StartBeijing) &&
                     _resume >= EndAt(0) && _resume <= EndAt(_last);
-                int count = _undo != null || _selected != null ? 6 : 4;
+                int count = !HidePlans && _undo.Available ? 4 : 3;
                 ButtonAt(1, 0, 1, count, resume ? "继续" : "开始", ActionId.Start, Blue, ready);
                 ButtonAt(1, 1, 2, count, _tool == Tool.Pick ? "取消" : "选起点", _tool == Tool.Pick ? ActionId.Cancel : ActionId.Pick, Slate, ready);
                 ButtonAt(1, 2, 3, count, "统计", ActionId.Statistics, Green, ready && !busy);
-                ButtonAt(1, 3, 4, count, "CSV", ActionId.Export, Slate, ready && !busy);
-                if (count == 6)
-                {
-                    ButtonAt(1, 4, 5, count, "删除", ActionId.Delete, Slate, _selected != null);
-                    ButtonAt(1, 5, 6, count, "还原", ActionId.Undo, Slate, _undo != null);
-                }
+                if (count == 4) ButtonAt(1, 3, 4, count, "还原", ActionId.Undo, Slate);
             }
             else
             {
-                if (rec == null)
-                {
-                    ButtonAt(3, 0, 1, 3, "录制", ActionId.Record, Green, _cut >= 0);
-                    ButtonAt(3, 1, 2, 3, "录制＋麦", ActionId.RecordWithMic, Slate, _cut >= 0);
-                    ctx.DrawString("未录制", _font, Hint, x + width * 2 / 3 + 12, top + step * 3 + (h - unit.Height) / 2);
-                }
-                else
+                if (rec != null)
                 {
                     var elapsed = TimeSpan.FromMilliseconds(rec.ActiveMs);
                     var clock = $"{(int)elapsed.TotalMinutes:00}:{elapsed.Seconds:00}";
-                    var mic = rec.Paused ? "已暂停" : rec.WithAudio ? rec.AudioStatus : "录制";
+                    var mic = rec.Paused ? "已暂停" : rec.AudioStatus;
                     string badge = rec.Fault.Length > 0 ? "写入失败" : $"{mic} {clock}";
                     ctx.DrawString(badge, _font, rec.Paused ? Hint : Color.Salmon, x + 3, top + 3 * step + (h - unit.Height) / 2);
-                    ButtonAt(3, 4, 7, 12, rec.Paused ? rec.WithAudio ? "续录＋麦" : "继续录制" : "暂停录制",
+                    ButtonAt(3, 1, 2, 3, rec.Paused ? "续录＋麦" : "暂停录制",
                         ActionId.PauseRecord, rec.Paused ? Green : Slate);
-                    ButtonAt(3, 7, 9, 12, "书签", ActionId.Bookmark, Blue, rec.Running);
-                    ButtonAt(3, 9, 12, 12, "结束录制", ActionId.EndRecord, Red);
+                    ButtonAt(3, 2, 3, 3, "结束录制", ActionId.EndRecord, Red);
                 }
                 bool canStep = _cut >= 0 && _cut < _last;
-                ButtonAt(1, 0, 1, 6, "−1", ActionId.Back, Slate, _cut > 0);
-                ButtonAt(1, 1, 3, 6, "+1", ActionId.Next, Blue, canStep);
-                ButtonAt(1, 3, 4, 6, "+3", ActionId.Three, Slate, canStep);
-                ButtonAt(1, 4, 5, 6, "+5", ActionId.Five, Slate, canStep);
-                ButtonAt(1, 5, 6, 6, "退出", ActionId.Exit, Slate);
+                ButtonAt(1, 0, 1, 5, "−1", ActionId.Back, Slate, _cut > 0);
+                ButtonAt(1, 1, 3, 5, "+1", ActionId.Next, Blue, canStep);
+                ButtonAt(1, 3, 4, 5, "+5", ActionId.Five, Slate, canStep);
+                ButtonAt(1, 4, 5, 5, "退出", ActionId.Exit, Slate);
                 if (_tool is Tool.Long or Tool.Short)
                 {
                     ButtonAt(2, 0, 2, 3, "按当前收盘价进场", ActionId.AtClose, _tool == Tool.Long ? Green : Red);
@@ -324,13 +353,13 @@ public sealed partial class TrainingReplayIndicator
                 }
                 else
                 {
-                    ButtonAt(2, 0, 1, 7, "做多", ActionId.Long, Green, _cut >= 0);
-                    ButtonAt(2, 1, 2, 7, "做空", ActionId.Short, Red, _cut >= 0);
-                    ButtonAt(2, 2, 3, 7, "撤单", ActionId.CancelPending, Slate, CanCancel);
-                    ButtonAt(2, 3, 4, 7, "删除", ActionId.Delete, Slate, _selected != null);
-                    ButtonAt(2, 4, 5, 7, "还原", ActionId.Undo, Slate, _undo != null);
-                    ButtonAt(2, 5, 6, 7, "统计", ActionId.Statistics, Slate, _cut >= 0 && !busy);
-                    ButtonAt(2, 6, 7, 7, "CSV", ActionId.Export, Slate, _cut >= 0 && !busy);
+                    int cells = rec == null ? 7 : 5;
+                    ButtonAt(2, 0, 1, cells, "做多", ActionId.Long, Green, !HidePlans && _cut >= 0);
+                    ButtonAt(2, 1, 2, cells, "做空", ActionId.Short, Red, !HidePlans && _cut >= 0);
+                    ButtonAt(2, 2, 3, cells, "撤单", ActionId.CancelPending, Slate, !HidePlans && CanCancel);
+                    ButtonAt(2, 3, 4, cells, "还原", ActionId.Undo, Slate, !HidePlans && _undo.Available);
+                    ButtonAt(2, 4, 5, cells, "统计", ActionId.Statistics, Slate, _cut >= 0 && !busy);
+                    if (rec == null) ButtonAt(2, 5, 7, cells, "录制＋麦", ActionId.RecordWithMic, Blue, _cut >= 0);
                 }
             }
             var note = _tool switch
@@ -344,10 +373,13 @@ public sealed partial class TrainingReplayIndicator
                 _ when rec is { Running: true, ImageError.Length: > 0 } && _selected == null => "主图留图失败，操作仍在记录 · 详见设置",
                 _ when _message.Length > 0 => _message,
                 _ when _followNotice.Length > 0 => _followNotice,
+                _ when HidePlans => "计划已隐藏 · 统计仍保留",
                 _ when active => $"止盈 {ProfitTicks} 跳    ·    止损 {RiskTicks} 跳    ·    仅模拟",
                 _ => "选起点后逐根推进    ·    未启用回放"
             };
-            Label(rows - 1, note, width, Hint);
+            Label(rows - 1, note, width * 3 / 4 - 4, Hint);
+            ButtonAt(rows - 1, 3, 4, 4, HidePlans ? "显示计划" : "隐藏计划",
+                ActionId.TogglePlans, HidePlans ? Blue : Slate, _store != null && _preview == null);
         }
         Volatile.Write(ref _view, new HitMap(area, panel, buttons, handles, bodies));
     }

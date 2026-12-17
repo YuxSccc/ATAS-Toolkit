@@ -7,6 +7,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Threading;
 using ATAS.Indicators;
 using OFT.Attributes.Editors;
@@ -51,8 +52,12 @@ public sealed partial class TrainingReplayIndicator
     private int _scanFrom = -1, _scanTo = -1, _scanNext = -1;
     private bool _missingRowsReported;
     private Dispatcher? _recordDispatcher;
+    private WindowTicket? _pendingWindow;
+    private volatile bool _tryWindowFirst;
 
-    private void BeginRecording(bool audio)
+    internal RecordingSession.StartAudio Microphone { get; init; } = RecordingAudio.Start;
+
+    private void BeginRecording()
     {
         if (_recording != null || !_book.Active || _cut < 0 || _session is not { } id || _disposed != 0) return;
         var directory = RecordingSession.ResolveRoot(RecordingDirectory,
@@ -62,16 +67,20 @@ public sealed partial class TrainingReplayIndicator
         var rec = new RecordingSession(directory, new
         {
             instrument = id.Instrument, exchange = InstrumentInfo?.Exchange, chartType = id.ChartType,
-            timeFrame = id.Frame, group = id.Group, tickSize = id.Tick, periodSeconds = id.Period.TotalSeconds,
-            utcBasis = "ATAS candle open UTC", version = "1.2.2", footprints = RecordFootprints,
+            timeFrame = id.Frame, group = id.Group, trainingDates = id.Dates, tickSize = id.Tick, periodSeconds = id.Period.TotalSeconds,
+            utcBasis = "ATAS candle open UTC", version = ReplayVersion, footprints = RecordFootprints,
             checkpointSeconds = Math.Clamp(CheckpointSeconds, 10, 1800),
             screenshotSeconds = Math.Clamp(ScreenshotSeconds, 0, 1800)
-        }, audio);
+        }, audio: true, startAudio: Microphone);
         _recording = rec;
         try
         {
             LastRecordingPath = rec.DirectoryPath;
             _recordingNotice = "";
+            // Prefer the displayed chart, including indicators drawn after our own layer.
+            // Keep the CPU renderer for hosts without the native window component.
+            _tryWindowFirst = ChartInfo is Advanced_Time_And_Sales.Chartingg.ChartCoordinates &&
+                File.Exists(ChartWindowCapture.WorkerPath);
             _storedBars.Clear();
             _storedAnchors.Clear();
             _missingRowsReported = false;
@@ -106,6 +115,7 @@ public sealed partial class TrainingReplayIndicator
         {
             ObserveRecording("pause");
             rec.Pause("button");
+            CancelWindow();
             Interlocked.Exchange(ref _needFrame, 0);
         }
     }
@@ -116,6 +126,7 @@ public sealed partial class TrainingReplayIndicator
         if (rec == null) return;
         // Bound the audio segment before any UI cleanup, including off-thread chart disposal.
         rec.Stop(reason);
+        CancelWindow();
         Interlocked.Exchange(ref _needFrame, 0);
         if (Interlocked.Exchange(ref _recordTimer, null) is { } timer)
         {
@@ -151,11 +162,110 @@ public sealed partial class TrainingReplayIndicator
         if (Container is { } host) RedrawChart(new RedrawArg(host.Region) { ForceRedraw = true });
     }
 
+    private sealed record WindowTicket(FrameStamp Stamp, FrameView View, Rectangle Panel, CancellationTokenSource Stop);
+    private sealed record FrameView(Rectangle Area, int First, int Last, decimal BarWidth, decimal Spacing,
+        decimal Top, decimal Bottom, int MaskX, DateTime? KnownUntilUtc, decimal DpiX, decimal DpiY);
+
+    private FrameView CaptureView(IChart chart, Rectangle area, int cut, DateTime? until)
+    {
+        var pane = chart.PriceChartContainer;
+        return new(area, pane.FirstVisibleBarNumber, pane.LastVisibleBarNumber, pane.BarsWidth, pane.BarSpacing,
+            pane.GetPriceByY(area.Top), pane.GetPriceByY(area.Bottom - 1), MaskStart(area, chart, cut) - area.Left,
+            until, chart.DpiX, chart.DpiY);
+    }
+
+    private void CancelWindow()
+    {
+        var old = Interlocked.Exchange(ref _pendingWindow, null);
+        try { old?.Stop.Cancel(); } catch (ObjectDisposedException) { }
+    }
+
     private void RecordingRender(RenderContext context, Rectangle area)
     {
-        if (_recording is not { Running: true } rec || Interlocked.Exchange(ref _needFrame, 0) == 0) return;
-        // Called after the replay mask and plans. Never take a desktop screenshot.
-        rec.Frame(() => RecordingFrame.Capture(context, area));
+        try { RequestRecordingPixels(context, area); }
+        catch (Exception error)
+        {
+            // An unavailable view must never take down training or audio.
+            CancelWindow();
+            _recording?.Emit("frame_error", new { error = error.GetBaseException().Message });
+        }
+    }
+
+    private void RequestRecordingPixels(RenderContext context, Rectangle area)
+    {
+        if (_recording is not { Running: true } rec || ChartInfo is not { } chart) return;
+        if (Volatile.Read(ref _pendingWindow) is { } current)
+        {
+            if (current.View == CaptureView(chart, area, _cut, _book.CutUtc))
+                current.Stamp.Paint(context, area);
+            else CancelWindow();
+        }
+        if (Interlocked.Exchange(ref _needFrame, 0) == 0 || ScreenshotSeconds <= 0) return;
+        var view = CaptureView(chart, area, _cut, _book.CutUtc);
+        var requestedMs = rec.ElapsedMs;
+        rec.Frame(() =>
+        {
+            var copy = RecordingFrame.Capture(context, area);
+            try
+            {
+                if (_view is { } map)
+                {
+                    var panel = map.Panel;
+                    panel.Offset(-area.Left, -area.Top);
+                    copy.ValidatePlot(view.MaskX, panel);
+                }
+                copy.Context = new { view, requestedMs };
+                return copy;
+            }
+            catch { copy.Dispose(); throw; }
+        }, () =>
+        {
+            if (_view is not { } map || _recordDispatcher is not { } dispatcher)
+                throw new InvalidOperationException("训练面板未就绪。");
+            var stamp = FrameStamp.New(new Point(map.Panel.Left + 6 - area.Left, map.Panel.Top + 1 - area.Top));
+            stamp.Paint(context, area);
+            var panel = map.Panel;
+            panel.Offset(-area.Left, -area.Top);
+            var ticket = new WindowTicket(stamp, view, panel, new CancellationTokenSource());
+            Volatile.Write(ref _pendingWindow, ticket);
+            return ReadRecordingFrame(dispatcher, rec, ticket, chart, requestedMs);
+        }, _tryWindowFirst);
+    }
+
+    private async Task<CapturedFrame> ReadRecordingFrame(Dispatcher dispatcher, RecordingSession rec,
+        WindowTicket ticket, IChart chart, long requestedMs)
+    {
+        var token = ticket.Stop.Token;
+        try
+        {
+            // Wait for the marked chart to be presented. Never block the render thread.
+            await Task.Delay(60, token).ConfigureAwait(false);
+            ChartWindow Locate()
+            {
+                if (!rec.Running || !ReferenceEquals(_recording, rec) || _disposed != 0 || !Visible ||
+                    !ReferenceEquals(ChartInfo, chart) || ScreenshotSeconds <= 0 ||
+                    Container is not { } pane || CaptureView(chart, pane.Region, _cut, _book.CutUtc) != ticket.View)
+                    throw new InvalidOperationException("图表位置已改变，已放弃上一帧。");
+                return ChartWindow.Locate(chart, pane.Region);
+            }
+            var window = await dispatcher.InvokeAsync(Locate, DispatcherPriority.Background, token).Task.ConfigureAwait(false);
+            var copy = await Task.Run(() => ChartWindowCapture.ReadAsync(window, ticket.Stamp, token), token).ConfigureAwait(false);
+            try
+            {
+                copy.ValidatePlot(ticket.View.MaskX, ticket.Panel);
+                if (window != await dispatcher.InvokeAsync(Locate, DispatcherPriority.Background, token).Task.ConfigureAwait(false))
+                    throw new InvalidOperationException("图窗位置已改变，已跳过截图。");
+                copy.Context = new { view = ticket.View, requestedMs, receivedMs = rec.ElapsedMs };
+                _tryWindowFirst = true;
+                return copy;
+            }
+            catch { copy.Dispose(); throw; }
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _pendingWindow, null, ticket);
+            ticket.Stop.Dispose();
+        }
     }
 
     private void RecordingTick(object? sender, EventArgs args)
@@ -256,7 +366,6 @@ public sealed partial class TrainingReplayIndicator
             int first = Math.Clamp(pane.FirstVisibleBarNumber, 0, CurrentBar - 1);
             int last = Math.Min(CurrentBar - 1, pane.LastVisibleBarNumber);
             var until = _book.CutUtc;
-            if (state.Cut != until) state.ClearFocus();
             if (state.Cut.HasValue && until < state.Cut && reason != "resume")
             {
                 rec.Rewind(state.Cut, until);
@@ -268,7 +377,8 @@ public sealed partial class TrainingReplayIndicator
                 pane.BarsWidth, pane.BarSpacing, chart.ChartVisualMode.ToString(), chart.FootprintContentMode.ToString(),
                 chart.FootprintVisualMode.ToString(), chart.FootprintColorScheme.ToString(), chart.DpiX, chart.DpiY);
             var tools = new RecordedTool(_selected, _tool.ToString(), _folded, _drag?.Handle.ToString(), _preview,
-                _selectedResult?.Status.ToString(), _message, PlanWidth, ProfitTicks, RiskTicks);
+                _selectedResult?.Status.ToString(), _message, PlanWidth, ProfitTicks, RiskTicks, PlanAlpha,
+                ShowResultsOnly, VisibleOutcomes(), HidePlans);
             var plans = _book.Revealed(until, session.Period, _selected);
             var mouse = chart.MouseLocationInfo;
             if (!resuming && !mouse.IsMouseLeave) RecordPointer("move", mouse.LastPosition);

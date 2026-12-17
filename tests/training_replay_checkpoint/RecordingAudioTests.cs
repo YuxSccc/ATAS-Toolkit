@@ -47,6 +47,13 @@ internal static class RecordingAudioTests
         if (!condition) throw new InvalidDataException(message);
     }
 
+    public static RecordingAudio OpenSynthetic(string path, Action<string, object> log, CancellationToken token)
+    {
+        var source = new SyntheticInput();
+        return RecordingAudio.StartCore(Path.GetFileName(path), log, token, source,
+            () => File.Open(path, FileMode.CreateNew, FileAccess.Write), () => Volatile.Read(ref source.Now));
+    }
+
     public static void Run()
     {
         CheckSegment(false);

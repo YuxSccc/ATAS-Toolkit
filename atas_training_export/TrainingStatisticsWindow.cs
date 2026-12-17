@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -17,6 +18,8 @@ internal static class ReportColors
     public static readonly SolidColorBrush Secondary = Solid(0xa7, 0xb8, 0xc9);
     public static readonly SolidColorBrush Positive = Solid(0x4d, 0xdc, 0xbb);
     public static readonly SolidColorBrush Negative = Solid(0xff, 0x94, 0x89);
+    public static readonly SolidColorBrush Curve = Solid(0x82, 0xbd, 0xf1);
+    public static readonly SolidColorBrush Selection = Solid(0x31, 0x60, 0x89);
 
     private static SolidColorBrush Solid(byte r, byte g, byte b)
     {
@@ -29,6 +32,7 @@ internal static class ReportColors
 internal sealed class TrainingStatisticsWindow : Window
 {
     private readonly Action _editRanges;
+    private bool _byTime = true, _bySession = true;
     private const string Unavailable = "—";
 
     public TrainingStatisticsWindow(Action editRanges)
@@ -45,7 +49,8 @@ internal sealed class TrainingStatisticsWindow : Window
         UseLayoutRounding = true;
     }
 
-    public void Present(ExportContext context, ExportRequest request, TrainingStatistics stats)
+    public void Present(ExportContext context, ExportRequest request, TrainingStatistics stats,
+        Func<Window, Task<bool>>? exportCsv = null)
     {
         Title = $"训练统计  ·  {context.Instrument}  {context.Timeframe}";
         var root = new DockPanel
@@ -54,6 +59,33 @@ internal sealed class TrainingStatisticsWindow : Window
             Margin = new Thickness(24, 19, 24, 16)
         };
         var header = new DockPanel { Margin = new Thickness(0, 0, 0, 18) };
+        if (exportCsv != null)
+        {
+            var save = new Button
+            {
+                Content = "导出 CSV", Padding = new Thickness(14, 6, 14, 6), Margin = new Thickness(8, 0, 0, 0),
+                MinWidth = 98, VerticalAlignment = VerticalAlignment.Center, IsEnabled = stats.Total.Plans > 0,
+                Foreground = ReportColors.Background, Background = ReportColors.Curve, FontSize = 13,
+                ToolTip = "导出本次统计区间和筛选下的所有计划，含未平仓和顺序不明的记录。"
+            };
+            save.Click += async (_, _) =>
+            {
+                save.IsEnabled = false;
+                try
+                {
+                    if (await exportCsv(this)) save.Content = "已导出 CSV";
+                }
+                catch (Exception error)
+                {
+                    save.Content = "导出 CSV";
+                    if (IsVisible) MessageBox.Show(this, error.GetBaseException().Message, "导出 CSV 失败",
+                        MessageBoxButton.OK, MessageBoxImage.Error);
+                }
+                finally { save.IsEnabled = true; }
+            };
+            DockPanel.SetDock(save, Dock.Right);
+            header.Children.Add(save);
+        }
         var edit = new Button
         {
             Content = "调整区间", Padding = new Thickness(16, 6, 16, 6),
@@ -92,22 +124,55 @@ internal sealed class TrainingStatisticsWindow : Window
         DockPanel.SetDock(metrics, Dock.Top);
         root.Children.Add(metrics);
 
-        var bottom = new StackPanel { Margin = new Thickness(0, 14, 0, 0) };
-        bottom.Children.Add(Breakdown(stats));
+        var bottom = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
+        var tabs = new DockPanel { Margin = new Thickness(0, 0, 0, 3) };
+        var description = Text("", 12, ReportColors.Secondary);
+        description.VerticalAlignment = VerticalAlignment.Center;
+        description.Margin = new Thickness(12, 0, 0, 0);
+        var sessions = Breakdown(stats, true);
+        var sides = Breakdown(stats, false);
+        var sections = Switch("按时段", "按方向", _bySession, session =>
+        {
+            _bySession = session;
+            sessions.Visibility = session ? Visibility.Visible : Visibility.Collapsed;
+            sides.Visibility = session ? Visibility.Collapsed : Visibility.Visible;
+            description.Text = session ? "按入场时间归属 · 北京时间 · 仅统计已平仓单" : "按计划方向汇总";
+            description.ToolTip = session ? "按 CSV 的入场时间划分。无逐笔时，盘中触价沿用该根收盘时间估计。美盘跨午夜至次日 06:00。" : null;
+        });
+        tabs.Children.Add(sections);
+        tabs.Children.Add(description);
+        bottom.Children.Add(tabs);
+        bottom.Children.Add(sessions);
+        bottom.Children.Add(sides);
         var note = Text(Coverage(stats), 12.5, ReportColors.Secondary);
         note.TextWrapping = TextWrapping.Wrap;
-        note.Margin = new Thickness(0, 12, 0, 0);
+        note.Margin = new Thickness(0, 6, 0, 0);
         bottom.Children.Add(note);
         DockPanel.SetDock(bottom, Dock.Bottom);
         root.Children.Add(bottom);
 
         var pane = new DockPanel();
         var heading = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
-        var axis = Text("累计平仓笔数", 12, ReportColors.Secondary);
-        axis.VerticalAlignment = VerticalAlignment.Center;
-        DockPanel.SetDock(axis, Dock.Right);
-        heading.Children.Add(axis);
-        heading.Children.Add(Text("训练净值曲线", 15, ReportColors.Text, true));
+        var chart = hasResults ? new EquityChart(stats.Curve) : null;
+        var caption = Text("", 12, ReportColors.Secondary);
+        caption.VerticalAlignment = VerticalAlignment.Center;
+        caption.Margin = new Thickness(12, 0, 0, 0);
+        if (chart != null)
+        {
+            var axis = Switch("按时间", "按笔数", _byTime, time =>
+            {
+                _byTime = time;
+                chart.SetAxis(time);
+                caption.Text = time ? "平仓时间 · 北京时间" : "累计平仓笔数";
+                caption.ToolTip = time ? "从首笔已结算计划的决策到最后平仓，横轴按实际经过时间排列。悬停查看最近一次结算。" : "每笔等距，同时平仓合并结算。";
+            });
+            DockPanel.SetDock(axis, Dock.Right);
+            heading.Children.Add(axis);
+        }
+        var title = Text("训练净值曲线", 15, ReportColors.Text, true);
+        title.VerticalAlignment = VerticalAlignment.Center;
+        heading.Children.Add(title);
+        heading.Children.Add(caption);
         DockPanel.SetDock(heading, Dock.Top);
         pane.Children.Add(heading);
         var timing = stats.ConfirmedLater > 0 ? $"    ·    {stats.ConfirmedLater} 笔按最晚确认时间结算" : "";
@@ -116,8 +181,8 @@ internal sealed class TrainingStatisticsWindow : Window
         basis.Margin = new Thickness(0, 8, 0, 0);
         DockPanel.SetDock(basis, Dock.Bottom);
         pane.Children.Add(basis);
-        if (hasResults)
-            pane.Children.Add(new EquityChart(stats.Curve));
+        if (chart != null)
+            pane.Children.Add(chart);
         else
         {
             var message = Text(stats.Total.Plans == 0 ? "当前范围没有训练计划，请调整区间或筛选条件。" :
@@ -152,20 +217,59 @@ internal sealed class TrainingStatisticsWindow : Window
         return panel;
     }
 
-    private static Grid Breakdown(TrainingStatistics stats)
+    private static StackPanel Switch(string first, string second, bool initial, Action<bool> select)
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal };
+        Button Option(string label)
+        {
+            var button = new Button
+            {
+                Content = label, Padding = new Thickness(12, 3, 12, 3), FontSize = 12.5,
+                BorderThickness = new Thickness(0), MinWidth = 70,
+                Foreground = ReportColors.Text, Margin = new Thickness(1, 0, 0, 0)
+            };
+            row.Children.Add(button);
+            return button;
+        }
+        var a = Option(first);
+        var b = Option(second);
+        void Set(bool left)
+        {
+            a.Background = left ? ReportColors.Selection : ReportColors.Grid;
+            b.Background = left ? ReportColors.Grid : ReportColors.Selection;
+            select(left);
+        }
+        a.Click += (_, _) => Set(true);
+        b.Click += (_, _) => Set(false);
+        Set(initial);
+        return row;
+    }
+
+    private static Grid Breakdown(TrainingStatistics stats, bool sessions)
     {
         var grid = new Grid();
-        var titles = new[] { "方向", "计划", "已平仓", "盈 / 亏", "胜率", "盈亏比", "平均每笔", "累计盈亏" };
-        for (int i = 0; i < titles.Length; i++) grid.ColumnDefinitions.Add(new ColumnDefinition());
+        var titles = new[] { sessions ? "时段" : "方向", sessions ? "多 / 空" : "计划", "已平仓", "盈 / 亏", "胜率", "盈亏比", "逐笔夏普", "平均每笔", "累计盈亏" };
+        for (int i = 0; i < titles.Length; i++)
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(
+                sessions && i == 0 ? 143 : 1, sessions && i == 0 ? GridUnitType.Pixel : GridUnitType.Star) });
         AddRow(titles, null);
-        AddSide("做多", stats.Long);
-        AddSide("做空", stats.Short);
-        AddSide("合计", stats.Total);
+        if (sessions)
+        {
+            foreach (var group in stats.Sessions)
+                AddSide($"{group.Name}   {group.Hours}", group.Metrics, $"{group.Long} / {group.Short}");
+            AddSide("合计", stats.Total, $"{stats.Long.Closed} / {stats.Short.Closed}");
+        }
+        else
+        {
+            AddSide("做多", stats.Long);
+            AddSide("做空", stats.Short);
+            AddSide("合计", stats.Total);
+        }
         return grid;
 
-        void AddSide(string name, TradeMetrics side) => AddRow(
-            [name, side.Plans.ToString(), side.Closed.ToString(), $"{side.Wins} / {side.Losses}",
-             Percent(side.WinRate), Ratio(side.PayoffRatio), Signed(side.AverageR),
+        void AddSide(string name, TradeMetrics side, string? counts = null) => AddRow(
+            [name, counts ?? side.Plans.ToString(), side.Closed.ToString(), $"{side.Wins} / {side.Losses}",
+             Percent(side.WinRate), Ratio(side.PayoffRatio), side.TradeSharpe?.ToString("F2") ?? Unavailable, Signed(side.AverageR),
              side.Closed > 0 ? Signed(side.TotalR) : Unavailable], side);
 
         void AddRow(string[] values, TradeMetrics? side)
@@ -174,14 +278,15 @@ internal sealed class TrainingStatisticsWindow : Window
             grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             for (int i = 0; i < values.Length; i++)
             {
-                var color = side == null ? ReportColors.Secondary : i >= 6 ? SignColor(side.TotalR) : ReportColors.Text;
-                var label = Text(values[i], row == 0 ? 12 : 13.5, color, row == 3);
+                var color = side == null ? ReportColors.Secondary : i >= 7 ? SignColor(side.TotalR) : ReportColors.Text;
+                int totalRow = sessions ? 4 : 3;
+                var label = Text(values[i], row == 0 ? 12 : 13, color, row == totalRow);
                 label.TextAlignment = i == 0 ? TextAlignment.Left : TextAlignment.Right;
                 label.ToolTip = values[i];
                 var cell = new Border
                 {
-                    BorderBrush = ReportColors.Grid, BorderThickness = new Thickness(0, 0, 0, row == 0 || row == 2 ? 1 : 0),
-                    Padding = new Thickness(0, 5, 0, 5), Child = label
+                    BorderBrush = ReportColors.Grid, BorderThickness = new Thickness(0, 0, 0, row == 0 || row == totalRow - 1 ? 1 : 0),
+                    Padding = new Thickness(0, 3, 0, 3), Child = label
                 };
                 Grid.SetRow(cell, row);
                 Grid.SetColumn(cell, i);

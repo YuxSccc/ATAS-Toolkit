@@ -408,6 +408,25 @@ Check(noClosed.Curve.Count == 1 && noClosed.Total is { Closed: 0, WinRate: null,
     TrainingStatistics.Calculate(filtered).Total.Plans == filtered.Rows.Count, "empty preview and range/selection filters follow analysis report");
 var several = Statistics(shortWin, tp, gapStop);
 Check(several.Total.PayoffRatio == 1.25m && several.EndValue == 1.018m, "payoff compares average win with average loss");
+DateTime UtcAt(int hour, int minute = 0) =>
+    new DateTime(2025, 10, 2, hour, minute, 0, DateTimeKind.Utc).AddHours(-8);
+Check(SessionMetrics.Index(UtcAt(6).AddTicks(-1)) == 2 && SessionMetrics.Index(UtcAt(6)) == 0 &&
+    SessionMetrics.Index(UtcAt(15).AddTicks(-1)) == 0 && SessionMetrics.Index(UtcAt(15)) == 1 &&
+    SessionMetrics.Index(UtcAt(21).AddTicks(-1)) == 1 && SessionMetrics.Index(UtcAt(21)) == 2 &&
+    SessionMetrics.Index(UtcAt(0)) == 2, "Beijing session boundaries include the first instant and exclude the end");
+var overnight = Statistics(
+    tp with { EntryUtc = UtcAt(14,55), ExitUtc = UtcAt(15,10) },
+    sl with { EntryUtc = UtcAt(15), ExitUtc = UtcAt(15,10) },
+    shortWin with { EntryUtc = UtcAt(21), ExitUtc = UtcAt(0).AddDays(1) },
+    shortWin with { EntryUtc = UtcAt(1).AddDays(1), ExitUtc = UtcAt(2).AddDays(1) }, ambiguous, open, pending);
+Check(overnight.Sessions[0].Long == 1 && overnight.Sessions[0].Metrics.Wins == 1 &&
+      overnight.Sessions[1].Metrics.Losses == 1 && overnight.Sessions[2].Short == 2 &&
+      overnight.Sessions.Sum(s => s.Metrics.TotalR) == overnight.Total.TotalR &&
+      overnight.Sessions.Sum(s => s.Metrics.Closed) == 4,
+      "attribute by fill time including midnight, excluding unconfirmed trades");
+Check(overnight.Curve[1].Utc == UtcAt(15,10) && overnight.Curve[1].Closed == 2 &&
+    overnight.Curve[1].ChangeR == tp.RMultiple + sl.RMultiple &&
+    overnight.Curve[^1].Utc == UtcAt(2).AddDays(1), "equity settles by exit instant and nets simultaneous trades");
 
 if (args.Length > 0)
 {

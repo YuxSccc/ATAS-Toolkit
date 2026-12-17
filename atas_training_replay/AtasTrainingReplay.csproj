@@ -4,14 +4,15 @@
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <AssemblyName>AtasTrainingReplay</AssemblyName>
-    <Version>1.2.2</Version>
-    <FileVersion>1.2.2.0</FileVersion>
+    <Version>1.6.1</Version>
+    <FileVersion>1.6.1.0</FileVersion>
     <!-- Existing chart templates refer to this assembly identity. -->
     <AssemblyVersion>1.1.1.0</AssemblyVersion>
     <ATAS_HOME Condition="'$(ATAS_HOME)' == ''">D:\ATAS Platform</ATAS_HOME>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Checkpoint" />
+    <InternalsVisibleTo Include="TrainingReplaySdk" />
     <Compile Include="../atas_drawing_sync/NativeChartAccess.cs" Link="Shared/NativeChartAccess.cs" />
     <Reference Include="OFT.Platform.Core"><HintPath>$(ATAS_HOME)\OFT.Platform.Core.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="SkiaSharp"><HintPath>$(ATAS_HOME)\SkiaSharp.dll</HintPath><Private>false</Private></Reference>

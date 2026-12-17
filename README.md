@@ -13,7 +13,7 @@ ATAS 指标与工具集，涵盖手动复盘、训练统计、图表标注、行
 | 行情导出 | `AtasTradeExport` | [按价位导出足迹数据和 Level1 逐笔成交](docs/ATAS_TRADE_EXPORT.md) |
 | 交易回顾 | `Exness Trade Review` | [同步 Exness 成交，在对应图表上查看开平仓位置](docs/EXNESS_TRADE_REVIEW.md) |
 
-使用手动复盘时，统计和 CSV 导出已集成在复盘面板中。只需要分析 ATAS 原生多空头寸时，可以单独加载训练统计指标。
+手动复盘时，点「统计」查看净值曲线，在统计窗口点「导出 CSV」保存当前明细。只需要分析 ATAS 原生多空头寸时，可以单独加载训练统计指标。
 
 ## ATAS → MT5 桥接
 

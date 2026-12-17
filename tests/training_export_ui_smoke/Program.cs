@@ -105,6 +105,8 @@ internal static class Program
         empty.Close();
         var replay = new TrainingExportDialog(context, plans, loaded, [crossDay], loaded.EndUtc, replayTool: true);
         var replayUi = Descendants(Layout(replay, 844, 524)).ToArray();
+        Check(!replayUi.OfType<Button>().Any(b => b.Content?.ToString()?.Contains("CSV") == true),
+            "replay range editor adjusts the displayed report without a second export action");
         var replayRange = replayUi.OfType<DataGrid>().Single().Items.Cast<RangeRow>().Single();
         Check(replay.ReadSelection().Windows.Single().EndUtc == loaded.EndUtc,
             "the last revealed close can be included in a replay report");
@@ -122,7 +124,12 @@ internal static class Program
         var results = SampleReport(t, request);
         var stats = TrainingStatistics.Calculate(results);
         var sample = context with { Instrument = "GC  ·  模拟样本" };
-        overview.Present(sample, request, stats);
+        int exports = 0;
+        overview.Present(sample, request, stats, owner =>
+        {
+            if (ReferenceEquals(owner, overview)) exports++;
+            return System.Threading.Tasks.Task.FromResult(false);
+        });
         var body = Layout(overview, 948, 648);
         var chart = Descendants(body).OfType<EquityChart>().Single();
         Check(chart.ActualWidth > 700 && chart.ActualHeight > 180, "chart fills the report");
@@ -135,6 +142,45 @@ internal static class Program
         Descendants(body).OfType<Button>().Single(b => Equals(b.Content, "调整区间")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         Check(editing, "overview can return to range selection");
         if (args.Length > 1) RenderOverview(body, 948, 648, args[1]);
+        Press("导出 CSV");
+        Check(exports == 1 && Descendants(body).OfType<Button>().Single(b => Equals(b.Content, "导出 CSV")).IsEnabled,
+            "export uses the statistics window as owner and remains available after cancelling save");
+        void Press(string label) => Descendants(body).OfType<Button>().Single(b => Equals(b.Content, label))
+            .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Check(chart.ByTime && labels.Any(t => t.Contains("亚盘")) && labels.Any(t => t.Contains("欧盘")) &&
+            labels.Any(t => t.Contains("美盘")), "time chart and session breakdown are the defaults");
+        Press("按笔数");
+        Press("按方向");
+        Layout(overview, 948, 648);
+        Check(!chart.ByTime && Math.Abs(chart.Fraction(1) - (double)stats.Curve[1].Closed / stats.Total.Closed) < 1e-9,
+            "trade-count mode plots the same settlements by cumulative fills");
+        if (args.Length > 2) RenderOverview(body, 948, 648, args[2]);
+        Press("按时段");
+        Press("按时间");
+        var uneven = new EquityChart([new(0,1,0,t,0), new(1,1.02m,0,t.AddMinutes(2),2),
+            new(2,1.01m,.01m,t.AddMinutes(3),-1), new(3,1.03m,0,t.AddHours(1),2)]);
+        Check(chart.ByTime && Math.Abs(uneven.Fraction(2) - .05) < 1e-9 && uneven.Nearest(.04) == 1 &&
+            uneven.Nearest(.06) == 2 && uneven.Nearest(1) == 3, "real duration preserves inactive gaps and hover selects nearest settlement");
+        uneven.SetAxis(false);
+        Check(Math.Abs(uneven.Fraction(2) - 2d/3) < 1e-9 && uneven.Nearest(.7) == 2, "hover follows the selected axis");
+        if (args.Length > 3)
+        {
+            var across = results with { Rows = results.Rows.Select((r,i) =>
+            {
+                if (!r.CountsForStatistics) return r;
+                int minutes = i < 16 ? 12+i*7 : i < 30 ? 450+(i-16)*3 : 805+(i-30)*12;
+                var when = t.Date.AddMinutes(minutes);
+                return r with { PlanStartBar = r.PlanStartBar with { OpenUtc = when.AddMinutes(-2), CloseUtc = when.AddMinutes(-1) },
+                    EntryUtc = when, ExitUtc = when.AddMinutes(2) };
+            }).ToArray() };
+            var sampleRange = request with { Windows = [new TrainingWindow("模拟", t.Date, t.Date.AddHours(18))] };
+            overview.Present(sample, sampleRange, TrainingStatistics.Calculate(across));
+            var wide = Layout(overview, 948, 648);
+            RenderOverview(wide, 948, 648, args[3]);
+            overview.Present(sample, request, stats);
+            body = Layout(overview, 948, 648);
+            chart = Descendants(body).OfType<EquityChart>().Single();
+        }
         Layout(overview, 762, 520);
         Check(chart.ActualHeight > 90, "chart remains visible at minimum size");
         foreach (var status in new[] { TradeStatus.SL, TradeStatus.TP, TradeStatus.OPEN })

@@ -3,7 +3,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-// Standalone, read-only inspector. No ATAS references, plugin loading or UI automation.
+// Offline unless --atas is explicitly selected. Never loads ATAS or simulates input.
 internal static class Program
 {
     private static readonly JsonSerializerOptions Pretty = new(JsonSerializerDefaults.Web)
@@ -13,14 +13,40 @@ internal static class Program
     {
         try
         {
-            if (args.Length is < 2 or > 3)
-                throw new ArgumentException("TrainingReview <session directory> <elapsed ms | hh:mm:ss.fff | end> [new output directory]");
+            // Redirected Windows tools otherwise inherit the locale code page
+            // in WSL, which can make a JSON status containing Chinese unreadable.
+            if (Console.IsOutputRedirected)
+                Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+            string? channel = null;
+            if (args is ["--atas", var name, ..]) { channel = name; args = args[2..]; }
+            if (channel != null && args is ["--range-status"] or ["--load-range", _, _])
+            {
+                var status = HistoryClient.Execute(channel, args).GetAwaiter().GetResult();
+                Console.WriteLine(JsonSerializer.Serialize(status, Pretty));
+                return 0;
+            }
+            bool autoRange = channel != null && args is ["--auto-range", ..];
+            if (autoRange) args = args[1..];
+            bool hidePlans = args is ["--hide-plans", ..];
+            string? planId = null;
+            if (hidePlans) args = args[1..];
+            else if (args is ["--plan", var id, ..])
+            {
+                if (string.IsNullOrWhiteSpace(id) || id.StartsWith("--", StringComparison.Ordinal))
+                    throw new ArgumentException("请指定完整的模拟计划 ID。");
+                planId = id;
+                args = args[2..];
+            }
+            if (args.Length is < 2 or > 3 || args[0].StartsWith("--", StringComparison.Ordinal) ||
+                channel != null && args.Length != 3)
+                throw new ArgumentException("TrainingReview [--atas <channel> [--auto-range]] [--hide-plans | --plan <id>] <session directory> <elapsed ms | hh:mm:ss.fff | end> [new output directory]\nTrainingReview --atas <channel> (--range-status | --load-range yyyy-MM-dd yyyy-MM-dd)");
             var root = Path.GetFullPath(args[0]);
             long target = args[1] == "end" ? long.MaxValue : args[1].Contains(':')
                 ? checked((long)TimeSpan.Parse(args[1], CultureInfo.InvariantCulture).TotalMilliseconds)
                 : long.Parse(args[1], CultureInfo.InvariantCulture);
             ArgumentOutOfRangeException.ThrowIfNegative(target);
             var log = Inspect(root, target);
+            var overlay = PlanOverlay.Resolve(log, hidePlans, planId);
             string path = args.Length == 3 ? Path.GetFullPath(args[2]) :
                 Path.Combine(root, "review", $"{log.LastMs}-{Guid.NewGuid():N}");
             if (Directory.Exists(path) && Directory.EnumerateFileSystemEntries(path).Any())
@@ -28,12 +54,12 @@ internal static class Program
             Directory.CreateDirectory(path);
             var png = Path.Combine(path, "reconstruction.png");
             bool ready = !log.Paused && !log.NeedsCheckpoint;
-            if (ready) ReviewChart.Draw(log, png);
+            if (ready) ReviewChart.Draw(log, overlay, png);
             var output = new
             {
                 requestedMs = target == long.MaxValue ? (long?)null : target,
                 log.LastMs, log.LastSeq, log.Segment, log.CheckpointMs, log.Paused, log.Stopped, log.NeedsCheckpoint,
-                log.Session, log.State, log.LastFrame, log.AudioStart,
+                log.Session, log.State, log.LastFrame, log.AudioStart, planOverlay = overlay.Description,
                 audioOffsetMs = log.AudioOffset(target), log.Bookmark, log.Findings,
                 visibleBars = log.Bars.Values.Where(b => b.Num("index") >= log.View.Num("first") &&
                     b.Num("index") <= log.View.Num("lastKnown")).OrderBy(b => b.Num("index")).ToArray(),
@@ -44,6 +70,13 @@ internal static class Program
             Console.WriteLine(path);
             Console.WriteLine($"{log.LastMs} ms, segment {log.Segment}, {log.Findings.Count} notices" +
                 (ready ? ", reconstructed view" : ", paused or missing checkpoint: last known state only"));
+            if (channel != null)
+            {
+                if (!ready || target != long.MaxValue && target > log.LastMs &&
+                    (log.Stopped || log.Findings.Any(f => f.StartsWith("Open or incomplete"))))
+                    throw new InvalidDataException("暂停、记录缺口或录制范围以外不发起定位。");
+                ChartReviewClient.Request(log, overlay, target, path, channel, Pretty, autoRange).GetAwaiter().GetResult();
+            }
             return 0;
         }
         catch (Exception e)

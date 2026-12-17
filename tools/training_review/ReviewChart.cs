@@ -11,7 +11,7 @@ internal static class ReviewChart
     private static DateTime Time(string value) => DateTime.Parse(value, CultureInfo.InvariantCulture,
         DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal);
 
-    public static void Draw(Review log, string file)
+    public static void Draw(Review log, PlanOverlay overlay, string file)
     {
         var state = log.State;
         var v = log.View;
@@ -109,13 +109,14 @@ internal static class ReviewChart
             Fill(Color.FromArgb(244,246,249),mask,top,w-mask,h);
             Line(Color.DarkGoldenrod,mask,top,mask,bottom);
         }
-        void Bracket(int a, int b, double entry, double target, double stop, bool cancelled)
+        void Bracket(int a, int b, double entry, double target, double stop, bool cancelled, int alpha = 46, string? result = null)
         {
             int middle = Y(entry);
             foreach (var (price, color) in new[] { (target,Green), (stop,Red) })
             {
+                if (result == "TP" && price == stop || result == "SL" && price == target) continue;
                 int y = Y(price);
-                Fill(Color.FromArgb(cancelled ? 12 : 46,color),a,Math.Min(y,middle),b-a,Math.Abs(middle-y));
+                if (alpha > 0) Fill(Color.FromArgb(alpha,color),a,Math.Min(y,middle),b-a,Math.Abs(middle-y));
                 Line(color,a,y,b,y,1,cancelled);
                 Label($"{Math.Abs(price-entry)/tick:0.##} ticks",Math.Min(b+4,w-95),y-18,color);
             }
@@ -166,17 +167,21 @@ internal static class ReviewChart
                     break;
                 case "Label": Label(d.Text("text"), (int)(d.Num("pixelX")-v.Num("x")),top+(int)(d.Num("pixelY")-v.Num("y")),color); break;
                 case "DrawingPosition":
-                    Bracket(a,b,d.Num("entryPrice"),d.Num("first"),d.Num("second"),false);
+                    if (overlay.Mode == "recorded")
+                        Bracket(a,b,d.Num("entryPrice"),d.Num("first"),d.Num("second"),false);
                     break;
             }
         }
-        foreach (var plan in state.ArrayOf("plans"))
+        foreach (var plan in overlay.Plans)
         {
-            if (!plan.Flag("visible")) continue;
             var p = state["tool"]?["preview"] is JsonObject preview && preview.Text("id") == plan.Text("id") ? preview : plan;
             int x = Anchor(p.Text("leftUtc"));
             int right = Math.Max(x+6,Anchor(p.Text("rightUtc")));
-            Bracket(x,right,p.Num("entryPrice"),p.Num("targetPrice"),p.Num("stopPrice"),p["cancelledUtc"] != null);
+            bool cancelled = p["cancelledUtc"] != null;
+            var key = cancelled ? "cancelled" : plan.Flag("selected") ? "focus" : "normal";
+            int alpha = state["tool"]?["fillAlpha"]?[key]?.GetValue<int>() ?? (cancelled ? 12 : 46);
+            Bracket(x,right,p.Num("entryPrice"),p.Num("targetPrice"),p.Num("stopPrice"),cancelled,Math.Clamp(alpha,0,255),
+                ChartReviewClient.ResultSide(state, p));
         }
         if (state["pointer"] is JsonObject pointer && pointer.Text("target") == "chart")
         {
@@ -189,7 +194,14 @@ internal static class ReviewChart
                 Math.Max(2,x-57),Math.Max(top,y-26),Color.White);
         }
         g.ResetClip();
-        Label($"模拟状态   {state["tool"]?.Text("message")}        仅重建已记录的主图形状与行情，不含外部指标图层", 10,bottom+34,Ink);
+        var status = overlay.Mode switch
+        {
+            "none" => "已隐藏计划",
+            "single" => "仅显示指定计划",
+            _ when overlay.RecordedHidden => "录制时已隐藏模拟计划",
+            _ => $"模拟状态   {state["tool"]?.Text("message")}"
+        };
+        Label($"{status}        仅重建已记录的主图形状与行情，不含外部指标图层", 10,bottom+34,Ink);
         using var output = new FileStream(file, FileMode.CreateNew, FileAccess.Write);
         image.Save(output,ImageFormat.Png);
     }

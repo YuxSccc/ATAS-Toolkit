@@ -53,6 +53,27 @@ internal static class RecordingFrameTests
         }
 
         CapturedFrame copied;
+        var blank = new SKBitmap(620, 380);
+        using (var empty = new CapturedFrame(blank, "test"))
+        {
+            blank.Erase(SKColors.Black);
+            Check(Rejected(() => empty.ValidatePlot(520, Rectangle.Empty)), "opaque black chart refused");
+            blank.Erase(SKColors.Transparent);
+            Check(Rejected(() => empty.ValidatePlot(520, Rectangle.Empty)), "transparent chart refused");
+        }
+        var annotated = new SKBitmap(120, 100);
+        using (var captured = new CapturedFrame(annotated, "test"))
+        {
+            annotated.Erase(SKColors.White);
+            captured.Annotate(new ReviewMarks([
+                new ReviewMark(10, 50, 50, 80, 20, false, false, "TP"),
+                new ReviewMark(70, 110, 50, 20, 80, false, false, "SL")], null));
+            var green = annotated.GetPixel(20, 35);
+            var red = annotated.GetPixel(80, 35);
+            Check(green.Green > green.Red && red.Red > red.Green &&
+                annotated.GetPixel(20, 65) == SKColors.White && annotated.GetPixel(80, 65) == SKColors.White,
+                "recaptured long TP and short SL retain only their realized side");
+        }
         using (var source = new Raster(size))
         {
             Paint(source.Context);
@@ -135,7 +156,7 @@ internal static class RecordingFrameTests
         var plan = new TrainingPlan("synthetic", true, bars[11].OpenUtc, bars[15].OpenUtc,
             3916m, 3910.5m, 3918.5m, true, true);
         chart.Restore(new State(72, bars[18].OpenUtc, 10, 39250, 3, 612, 335,
-            null, bars[12].OpenUtc, [plan], plan.Id, null, null, null, "Normal", false, "测试截图"));
+            null, bars[12].OpenUtc, [plan], plan.Id, ReplayUndo.Empty, null, null, "Normal", false, "测试截图"));
         chart.VerifyFrameCapture(temp);
     }
 }

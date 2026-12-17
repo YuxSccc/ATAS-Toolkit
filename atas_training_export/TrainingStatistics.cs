@@ -33,11 +33,37 @@ internal sealed record TradeMetrics(int Plans, int Closed, int Wins, int Losses,
     }
 }
 
-internal readonly record struct EquityPoint(int Closed, decimal Value, decimal Drawdown);
+internal readonly record struct EquityPoint(int Closed, decimal Value, decimal Drawdown, DateTime Utc, decimal ChangeR);
+
+internal sealed record SessionMetrics(string Name, string Hours, int Long, int Short, TradeMetrics Metrics)
+{
+    // The three windows are fixed Beijing clock times, independent of the
+    // chart's display time zone and of daylight saving in other markets.
+    internal static int Index(DateTime entryUtc) => entryUtc.AddHours(TrainingTime.OffsetHours).Hour switch
+    {
+        >= 6 and < 15 => 0,
+        >= 15 and < 21 => 1,
+        _ => 2
+    };
+
+    public static SessionMetrics[] Calculate(TrainingResult[] closed)
+    {
+        var groups = closed.ToLookup(row => Index(row.EntryUtc!.Value));
+        SessionMetrics Build(int index, string name, string hours)
+        {
+            var trades = groups[index].ToArray();
+            int longs = trades.Count(t => t.Plan.IsLong);
+            return new(name, hours, longs, trades.Length - longs,
+                TradeMetrics.Calculate(trades.Length, trades.Select(t => t.RMultiple!.Value)));
+        }
+        return [Build(0, "亚盘", "06:00–15:00"), Build(1, "欧盘", "15:00–21:00"), Build(2, "美盘", "21:00–06:00")];
+    }
+}
 
 internal sealed record TrainingStatistics(TradeMetrics Total, TradeMetrics Long, TradeMetrics Short,
     IReadOnlyList<EquityPoint> Curve, int Pending, int Open, int AmbiguousBoth, int AmbiguousEntry,
-    int Invalid, int MissingHistory, int IncompleteHistory, int ConfirmedLater, int Cancelled)
+    int Invalid, int MissingHistory, int IncompleteHistory, int ConfirmedLater, int Cancelled,
+    IReadOnlyList<SessionMetrics> Sessions)
 {
     // Fixed initial risk keeps overlapping positions independent of their exit order.
     private const decimal RiskPerR = 0.01m;
@@ -49,21 +75,23 @@ internal sealed record TrainingStatistics(TradeMetrics Total, TradeMetrics Long,
         var rows = report.Rows;
         var closed = rows.Where(row => row.CountsForStatistics)
             .OrderBy(row => row.ExitUtc).ToArray();
-        if (closed.Any(row => row.ExitUtc == null || row.RMultiple == null))
-            throw new InvalidOperationException("已平仓的训练记录缺少出场时间或风险倍数。");
+        if (closed.Any(row => row.EntryUtc == null || row.ExitUtc == null || row.RMultiple == null))
+            throw new InvalidOperationException("已平仓的训练记录缺少入场、出场时间或风险倍数。");
 
-        var points = new List<EquityPoint> { new(0, 1, 0) };
+        var start = closed.Length == 0 ? default : closed.Min(r => r.PlanStartUtc);
+        var points = new List<EquityPoint> { new(0, 1, 0, start, 0) };
         decimal highWater = 1, cumulativeR = 0;
         int settled = 0;
         // The OHLC model often gives several exits the same time. Settle those together so
         // sorting drawings by ID cannot manufacture an intermediate peak or drawdown.
         foreach (var group in closed.GroupBy(row => row.ExitUtc!.Value))
         {
-            cumulativeR += group.Sum(row => row.RMultiple!.Value);
+            var change = group.Sum(row => row.RMultiple!.Value);
+            cumulativeR += change;
             settled += group.Count();
             var value = 1 + cumulativeR * RiskPerR;
             highWater = Math.Max(highWater, value);
-            points.Add(new EquityPoint(settled, value, (highWater - value) / highWater));
+            points.Add(new EquityPoint(settled, value, (highWater - value) / highWater, group.Key, change));
         }
 
         TradeMetrics Side(bool isLong) => TradeMetrics.Calculate(rows.Count(row => row.Plan.IsLong == isLong),
@@ -74,6 +102,6 @@ internal sealed record TrainingStatistics(TradeMetrics Total, TradeMetrics Long,
             Count(TradeStatus.AMBIGUOUS_BOTH), Count(TradeStatus.AMBIGUOUS_ENTRY),
             Count(TradeStatus.INVALID_PLAN), report.MissingPlanHistory,
             rows.Count(row => row.Coverage == "loaded_history_ends_before_range"),
-            closed.Count(row => row.ConfirmedLater), Count(TradeStatus.CANCELLED));
+            closed.Count(row => row.ConfirmedLater), Count(TradeStatus.CANCELLED), SessionMetrics.Calculate(closed));
     }
 }

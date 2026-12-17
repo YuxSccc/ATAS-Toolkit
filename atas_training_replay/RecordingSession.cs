@@ -40,7 +40,7 @@ internal sealed class RecordingSession
     private RecordingAudio? _microphone;
     private int _audioIndex, _segment = 1;
     private long _sequence, _pausedAtMs, _totalPausedMs;
-    private int _skipped, _pendingImages;
+    private int _skipped, _pendingImages, _frames, _frameErrors;
     private volatile bool _paused, _stopping;
     private volatile string _fault = "", _audioStatus = "", _imageError = "";
     public string DirectoryPath { get; }
@@ -229,12 +229,17 @@ internal sealed class RecordingSession
         try { Volatile.Read(ref _microphone)?.RequestStop(); } catch (ObjectDisposedException) { }
     }
 
-    public void Frame(Func<CapturedFrame> capture)
+    public void Frame(Func<CapturedFrame> capture, Func<Task<CapturedFrame>>? fallback = null, bool windowFirst = false)
     {
         if (!Running) return;
         if (Interlocked.CompareExchange(ref _pendingImages, 1, 0) != 0)
         {
             Emit("frame_skipped", new { reason = "busy" });
+            return;
+        }
+        if (windowFirst && fallback != null)
+        {
+            _ = WindowFrame(fallback, Segment, "");
             return;
         }
         try
@@ -245,8 +250,38 @@ internal sealed class RecordingSession
         }
         catch (Exception error)
         {
+            if (fallback != null)
+            {
+                _ = WindowFrame(fallback, Segment, error.GetBaseException().Message);
+                return;
+            }
             _imageError = error.GetBaseException().Message;
             Emit("frame_error", new { error = _imageError });
+        }
+        Volatile.Write(ref _pendingImages, 0);
+    }
+
+    private async Task WindowFrame(Func<Task<CapturedFrame>> capture, int segment, string renderError)
+    {
+        try
+        {
+            var frame = await capture().ConfigureAwait(false);
+            lock (_gate)
+            {
+                if (segment == _segment && Post("frame", frame, segment)) return;
+            }
+            frame.Dispose();
+        }
+        catch (Exception e)
+        {
+            lock (_gate)
+            {
+                if (Running && segment == _segment)
+                {
+                    _imageError = e.GetBaseException().Message;
+                    Emit("frame_error", new { error = _imageError, renderError });
+                }
+            }
         }
         Volatile.Write(ref _pendingImages, 0);
     }
@@ -273,7 +308,8 @@ internal sealed class RecordingSession
                             {
                                 var file = $"chart-{e.Seq:D7}.png";
                                 frame.SavePng(Path.Combine(DirectoryPath, file));
-                                row = e with { Data = new { file, frame.Source, frame.Width, frame.Height } };
+                                row = e with { Data = new { file, frame.Source, frame.Width, frame.Height,
+                                    frame.SystemRelativeTicks, frame.Context } };
                                 _imageError = "";
                             }
                             catch (Exception error)
@@ -284,12 +320,14 @@ internal sealed class RecordingSession
                             finally { Volatile.Write(ref _pendingImages, 0); }
                         }
                     }
+                    if (row.Kind == "frame") ++_frames;
+                    if (row.Kind == "frame_error") ++_frameErrors;
                     await writer.WriteLineAsync(JsonSerializer.Serialize(row, Json)).ConfigureAwait(false);
                 }
                 await writer.FlushAsync().ConfigureAwait(false);
             }
             var summary = new { completed = _fault.Length == 0, error = _fault, skipped = _skipped,
-                events = _sequence, segments = _segment, endedUtc = DateTime.UtcNow };
+                events = _sequence, segments = _segment, frames = _frames, frameErrors = _frameErrors, endedUtc = DateTime.UtcNow };
             await File.WriteAllTextAsync(Path.Combine(DirectoryPath, "summary.json"),
                 JsonSerializer.Serialize(summary, Json)).ConfigureAwait(false);
         }

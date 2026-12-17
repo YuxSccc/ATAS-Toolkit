@@ -17,7 +17,7 @@ internal sealed record Band(string Id, DateTime From, decimal A, DateTime To, de
 internal sealed record CursorInfo(DateTime? BarOpenUtc, decimal? Price);
 internal sealed record State(int Width, DateTime RightBarUtc, int Offset, int TopTick, int PixelsPerTick,
     int MouseX, int MouseY, Band? Band, DateTime CutUtc, TrainingPlan[] Plans, string? Selected,
-    TrainingPlan[]? Undo, TrainingPlan? Preview, TrainingResult? Result, string Tool, bool Folded, string Message);
+    ReplayUndo Undo, TrainingPlan? Preview, TrainingResult? Result, string Tool, bool Folded, string Message);
 
 // All SDK objects here belong to this process. No ATAS window, real input, account or chart is attached.
 internal sealed partial class ChartFixture : IDisposable
@@ -66,7 +66,7 @@ internal sealed partial class ChartFixture : IDisposable
     private object? Read(string name) => Field(name).GetValue(_indicator);
     private void Set(string name, object? value) => Field(name).SetValue(_indicator, value);
 
-    public ChartFixture(Bar[] bars)
+    public ChartFixture(Bar[] bars, string? trainingRoot = null)
     {
         _bars = bars;
         var native = new { Data = new { Instrument = "GC", DrawingObjects = _list,
@@ -95,7 +95,7 @@ internal sealed partial class ChartFixture : IDisposable
         var chart = Fake.Make<IChart>((m, _) => m.Name switch
         {
             "get_ChartType" => "TimeFrame", "get_TimeFrame" => "M5", "get_PriceChartContainer" => pane,
-            "get_ColorsStore" => colors, "get_MouseLocationInfo" => _mouse, _ => Fake.Default(m.ReturnType)
+            "get_ColorsStore" => trainingRoot == null ? colors : View, "get_MouseLocationInfo" => _mouse, _ => Fake.Default(m.ReturnType)
         });
         ((Fake)(object)chart).ChartCore = native;
         var instrument = Fake.Make<IInstrumentInfo>((m, _) => m.Name switch
@@ -111,7 +111,9 @@ internal sealed partial class ChartFixture : IDisposable
             ? throw new InvalidOperationException("This test must remain offline") : Fake.Default(m.ReturnType));
         _indicator = new TrainingReplayIndicator
         {
-            TrainingGroup = Guid.NewGuid().ToString("N"), FollowCursor = false, IncludeNativePlans = false,
+            Microphone = RecordingAudioTests.OpenSynthetic,
+            TrainingGroup = Guid.NewGuid().ToString("N"), GroupByDates = trainingRoot != null, TrainingStorage = trainingRoot,
+            FollowCursor = false, IncludeNativePlans = false,
             QueryAtas = false, Level1Directory = "", StartBeijing = "2025-10-01 16:30",
             ProfitTicks = 25, RiskTicks = 55, PlanWidth = 4, Visible = true,
             DataProvider = Fake.Make<IIndicatorDataProvider>((m, _) => m.Name switch
@@ -124,6 +126,7 @@ internal sealed partial class ChartFixture : IDisposable
             Container = Fake.Make<IIndicatorContainer>((m, _) => m.Name == "get_Region" ? Plot : Fake.Default(m.ReturnType))
         };
         RenderIndicator(_raster.Context);
+        if (trainingRoot != null) return;
         var store = Field("_store");
         store.SetValue(_indicator, Activator.CreateInstance(store.FieldType,
             Path.Combine(AppContext.BaseDirectory, "synthetic-books"), _indicator.TrainingGroup));
@@ -132,7 +135,8 @@ internal sealed partial class ChartFixture : IDisposable
     private void RenderIndicator(RenderContext ctx)
     {
         typeof(TrainingReplayIndicator).GetMethod("OnRender", Private)!.Invoke(_indicator, [ctx, DrawingLayouts.Final]);
-        if (Read("_view") == null || _indicator.LastReplayError.Length > 0)
+        var dedicated = _indicator.AllowHistoryChange && !string.IsNullOrWhiteSpace(_indicator.ReviewChannel);
+        if ((Read("_view") == null) != dedicated || _indicator.LastReplayError.Length > 0)
             throw new InvalidOperationException("Indicator render failed " + _indicator.LastReplayError);
     }
 
@@ -160,7 +164,7 @@ internal sealed partial class ChartFixture : IDisposable
         return new((int)View.BarsWidth, _bars[View.LastVisibleBarNumber].OpenUtc, View.OffsetX,
             TopTick, PixelsPerTick, _mouse.LastPosition.X, _mouse.LastPosition.Y, ReadBand(),
             Property<DateTime>("CutUtc"), Property<TrainingPlan[]>("Plans"), (string?)Read("_selected"),
-            (TrainingPlan[]?)Read("_undo"), (TrainingPlan?)Read("_preview"), (TrainingResult?)Read("_selectedResult"),
+            (ReplayUndo)Read("_undo")!, (TrainingPlan?)Read("_preview"), (TrainingResult?)Read("_selectedResult"),
             Read("_tool")!.ToString()!, (bool)Read("_folded")!, (string)Read("_message")!);
     }
 

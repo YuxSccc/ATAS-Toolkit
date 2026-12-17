@@ -97,8 +97,8 @@ internal static class FaultChecks
             "truncated checkpoint ignored, valid earlier checkpoint plus complete changes suffices");
 
         // A valid picture cannot attest to the hidden undo state.
-        Check(after.Undo?.Length == 1, "the source really has a nonempty undo history");
-        var wrongUndo = after with { Undo = [] };
+        Check(after.Undo.Available && after.Undo.Steps[0].Length == 1, "the source really has a nonempty undo history");
+        var wrongUndo = after with { Undo = after.Undo with { Steps = [[]] } };
         player.Restore(wrongUndo);
         Check(Raster.DifferentPixels(t.Golden(Scenario.After), player.Paint()) == 0 &&
             Timeline.Fingerprint(player.Observe()) != t.Events[Scenario.After].StateHash,

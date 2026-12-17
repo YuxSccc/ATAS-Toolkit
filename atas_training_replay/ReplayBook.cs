@@ -63,6 +63,9 @@ internal static class ReplayRules
     public static string BookKey(string instrument, string chartType, string frame, string group) =>
         string.Join("\n", instrument, chartType, frame, group.Trim());
 
+    public static string RangeGroup(DateOnly start, DateOnly end) =>
+        FormattableString.Invariant($"dates:{start:yyyy-MM-dd}..{end:yyyy-MM-dd}");
+
     public static decimal Snap(decimal price, decimal tick) => Math.Round(price / tick, MidpointRounding.AwayFromZero) * tick;
 
     public static (decimal Reward, decimal Risk, decimal Ratio) Distances(TrainingPlan plan, decimal tick)

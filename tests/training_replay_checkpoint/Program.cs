@@ -39,6 +39,16 @@ internal static class Program
         NativeLibrary.SetDllImportResolver(typeof(SKSurface).Assembly, (name, _, _) =>
             name.Contains("SkiaSharp") ? NativeLibrary.Load(Path.Combine(Home, @"runtimes\win-x64\native\libSkiaSharp.dll")) : 0);
 
+        if (args is ["--review-fixture", var session, var client, var dir])
+        {
+            await ChartReviewTests.Run(session, client, dir);
+            return;
+        }
+        if (args is ["--window-fixture", var worker, var png])
+        {
+            await WindowCaptureTests.Verify(worker, png);
+            return;
+        }
         if (args is ["--frames"])
         {
             RecordingFrameTests.Run();
@@ -56,6 +66,12 @@ internal static class Program
             return;
         }
         var bars = History.Load();
+        if (args is ["--ranges", var reviewer, var dataRoot])
+        {
+            await ChartFixture.VerifyDates(bars, dataRoot);
+            await RangeTests.VerifyPipe(reviewer);
+            return;
+        }
         var output = Path.Combine(AppContext.BaseDirectory, "proof");
         if (args is ["--record"] or ["--record", _])
         {
@@ -74,7 +90,7 @@ internal static class Program
             return;
         }
         if (args.Length != 0)
-            throw new ArgumentException("Usage: Checkpoint [--verify-only|--audit|--native|--frames|--record [output]|--recording-root localAppData]");
+            throw new ArgumentException("Usage: Checkpoint [--verify-only|--audit|--native|--frames|--record [output]|--recording-root localAppData|--ranges reviewer output]");
         Directory.CreateDirectory(output);
         var timeline = await Scenario.Capture(bars, output);
         using var player = new ChartFixture(bars);

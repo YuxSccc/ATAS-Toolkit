@@ -11,7 +11,9 @@ internal sealed record ChartView(int X, int Y, int Width, int Height, decimal To
 internal sealed record RecordedPointer(int X, int Y, string Target, DateTime? BarUtc, decimal? Price,
     DateTime? KnownUntilUtc);
 internal sealed record RecordedTool(string? Selected, string Tool, bool Folded, string? Drag,
-    TrainingPlan? Preview, string? Status, string Message, int PlanWidth, int ProfitTicks, int RiskTicks);
+    TrainingPlan? Preview, string? Status, string Message, int PlanWidth, int ProfitTicks, int RiskTicks,
+    PlanFillAlpha FillAlpha, bool ResultsOnly = false, IReadOnlyDictionary<string, string>? ResultSides = null,
+    bool HidePlans = false);
 internal sealed record RecordedRow(decimal Price, decimal Bid, decimal Ask, decimal Volume);
 internal sealed record RecordedBar(int Index, DateTime OpenUtc, decimal Open, decimal High, decimal Low,
     decimal Close, decimal Volume, RecordedRow[]? Levels);
@@ -24,7 +26,6 @@ internal sealed class RecordingState(RecordingSession output)
 {
     private ChartSnapshot? _last;
     public RecordedPointer? Pointer { get; private set; }
-    public RecordedPointer? LastChartPoint { get; private set; }
     public DateTime? Cut => _last?.View.KnownUntilUtc;
 
     public void UpdateInteraction(ChartView view, RecordedTool tool, TrainingPlan[] plans)
@@ -35,14 +36,8 @@ internal sealed class RecordingState(RecordingSession output)
     public void Move(RecordedPointer current, string kind, string? button = null)
     {
         if (!output.Running || kind == "move" && Pointer == current) return;
-        if (output.Emit("pointer", new { kind, button, pointer = current }))
-        {
-            Pointer = current;
-            if (current.Target == "chart") LastChartPoint = current;
-        }
+        if (output.Emit("pointer", new { kind, button, pointer = current })) Pointer = current;
     }
-
-    public void ClearFocus() => LastChartPoint = null;
 
     private static void Changes<T>(RecordingSession writer, string topic, T[]? old, T[] current, Func<T,string> key)
     {
@@ -84,7 +79,7 @@ internal sealed class RecordingState(RecordingSession output)
             {
                 // We know the result of a pause, not the sequence of interactions during the gap.
                 if (!output.Resume(comparison, checkpoint)) return;
-                Pointer = LastChartPoint = null;
+                Pointer = null;
             }
             else
             {

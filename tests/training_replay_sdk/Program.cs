@@ -128,7 +128,7 @@ internal static class Program
         var all = new ObservableCollection<CandlePartSeries>{series};
         using var indicator = new TrainingReplayIndicator
         {
-            TrainingGroup=Guid.NewGuid().ToString("N"), FollowCursor=false, IncludeNativePlans=false,
+            TrainingGroup=Guid.NewGuid().ToString("N"), GroupByDates=false, FollowCursor=false, IncludeNativePlans=false,
             Level1Directory="", InitialBars=1, ProfitTicks=5, RiskTicks=5, Visible=true
         };
         indicator.DataProvider=Fake.Make<IIndicatorDataProvider>((m,_)=>m.Name switch
@@ -171,7 +171,7 @@ internal static class Program
         async Task VerifyReportGesture(string action)
         {
             var center = ButtonCenter(action);
-            var other = ButtonCenter(action == "Statistics" ? "Export" : "Statistics");
+            var other = ButtonCenter("TogglePlans");
             RenderControlMouseEventArgs Event(Point point) =>
                 new(RenderControlMouseButtons.Left,1,point.X,point.Y,0,default);
             bool Idle() => (int)Field("_reportBusy")! == 0 && Field("_statistics") == null;
@@ -223,11 +223,57 @@ internal static class Program
             Paint();
             return consumed && released && down.Handled && up.Handled;
         }
+        bool UndoKey(ModifierKeys modifiers = ModifierKeys.Control, IInputElement? focus = null,
+            bool alreadyHandled = false, bool checkRepeat = false, Key key = Key.Z)
+        {
+            var down = new KeyEventArgs(Keyboard.PrimaryDevice, keyboardSource, 1, key)
+                { RoutedEvent = Keyboard.KeyDownEvent, Handled = alreadyHandled };
+            var consumed = indicator.ProcessChartKey(down, modifiers, focus, false);
+            if (consumed && checkRepeat)
+            {
+                var plans = Plans();
+                var repeat = new KeyEventArgs(Keyboard.PrimaryDevice, keyboardSource, 2, key)
+                    { RoutedEvent = Keyboard.KeyDownEvent };
+                Check(indicator.ProcessChartKey(repeat, modifiers, focus, true) && repeat.Handled &&
+                    ReferenceEquals(plans, Plans()), "holding Ctrl+Z consumes repeats without undoing more edits");
+            }
+            var up = new KeyEventArgs(Keyboard.PrimaryDevice, keyboardSource, 3, key)
+                { RoutedEvent = Keyboard.KeyUpEvent };
+            var released = indicator.ProcessKeyUp(up);
+            if (consumed != released || down.Handled != (consumed || alreadyHandled) || up.Handled != released)
+                throw new Exception("Unbalanced hotkey routing");
+            Paint();
+            return consumed;
+        }
         async Task Wait(string expected)
         {
             for(var i=0;i<200 && !Status().Contains(expected);i++) await Task.Delay(10);
             Check(Status().Contains(expected),expected+" / "+Status()+" / "+indicator.LastReplayError);
             Paint();
+        }
+        async Task WaitOverlay()
+        {
+            for(int i = 0; i < 300 && Field("_outcomeWork") != null; i++) await Task.Delay(10);
+            if(Field("_outcomeWork") != null) throw new TimeoutException("Outcome rendering stalled");
+            Paint();
+        }
+        object[] Hits(string kind, string id)
+        {
+            var view = Field("_view")!;
+            var items = (IEnumerable)view.GetType().GetProperty(kind)!.GetValue(view)!;
+            return items.Cast<object>().Where(item =>
+                ((TrainingPlan)item.GetType().GetProperty("Plan")!.GetValue(item)!).Id == id).ToArray();
+        }
+        bool HasLevel(string id, string level) => Hits("Handles", id)
+            .Any(item => item.GetType().GetProperty("Kind")!.GetValue(item)!.ToString() == level);
+        bool BodyAt(string id, int x, int y) => Hits("Bodies",id)
+            .Any(item => ((Rectangle)item.GetType().GetProperty("Box")!.GetValue(item)!).Contains(x,y));
+        void Snapshot(string name)
+        {
+            if (args.Length < 3) return;
+            using var snap = canvas.Snapshot();
+            using var png = snap.Encode(SKEncodedImageFormat.Png,100);
+            File.WriteAllBytes(Path.Combine(args[2],name+".png"),png.ToArray());
         }
         Paint();
         var store=type.GetField("_store",Private)!;
@@ -238,6 +284,12 @@ internal static class Program
             VerifyReportOwner(type, Check);
             await VerifyReportGesture("Statistics");
             Press("Start");
+            var panelButtons = (IEnumerable)Field("_view")!.GetType().GetProperty("Buttons")!.GetValue(Field("_view"))!;
+            var actions = panelButtons.Cast<object>().Select(b =>
+                b.GetType().GetProperty("Action")!.GetValue(b)!.ToString()).ToHashSet();
+            Check(actions.Contains("RecordWithMic") && actions.Contains("Statistics") && actions.Contains("TogglePlans") &&
+                !actions.Overlaps(["Export", "Three", "Record", "Bookmark", "Delete"]),
+                "compact chart panel keeps microphone recording, statistics and visibility");
             using (var image=canvas.Snapshot())
             using (var pixels=SKBitmap.FromImage(image))
                 Check(pixels.GetPixel(38,60)==SKColors.DarkGray && pixels.GetPixel(41,60).Red==239,"mask starts at first unrevealed candle");
@@ -248,10 +300,64 @@ internal static class Program
             Press("Long");Click(280,192);
             await Wait("等待入场");
             var newer = Selected();
+            (SKColor Profit, SKColor Risk, SKColor Entry) Overlap()
+            {
+                Paint();
+                using var image = canvas.Snapshot();
+                using var pixels = SKBitmap.FromImage(image);
+                // x=120 is the gold replay boundary after advancing two bars.
+                return (pixels.GetPixel(130,150), pixels.GetPixel(130,210), pixels.GetPixel(130,192));
+            }
+            var normalFill = Overlap();
+            if (args.Length > 1)
+            {
+                using var image = canvas.Snapshot();
+                using var png = image.Encode(SKEncodedImageFormat.Png, 100);
+                File.WriteAllBytes(args[1], png.ToArray());
+            }
+            Check(indicator.PlanTransparency == 91 && normalFill.Profit.Red is >= 180 and <= 185 &&
+                normalFill.Risk.Green is >= 197 and <= 202, "overlapping plans use lighter profit and risk fills");
+            var bookBeforeHide = Field("_book");
+            var undoBeforeHide = (ReplayUndo)Field("_undo")!;
+            Press("TogglePlans");
+            var noPlans = Overlap();
+            Check(indicator.HidePlans && Field("_selected") == null &&
+                noPlans.Profit == new SKColor(239,242,245) && noPlans.Risk == noPlans.Profit &&
+                noPlans.Entry == noPlans.Profit && Plans().All(p =>
+                    Hits("Handles", p.Id).Length == 0 && Hits("Bodies", p.Id).Length == 0),
+                "hide removes every body, line, tag and hit region but retains the replay mask");
+            Snapshot("hidden");
+            Press("Long"); Press("Undo");
+            Check(ReferenceEquals(undoBeforeHide, Field("_undo")), "toggle preserves the Ctrl+Z boundary");
+            // Delete belongs to ATAS here, so only the shortcut boundary can change.
+            Check(!DeleteKey() && !UndoKey() && Field("_tool")!.ToString()=="Normal" &&
+                ReferenceEquals(bookBeforeHide, Field("_book")) &&
+                ReferenceEquals(undoBeforeHide.Steps, ((ReplayUndo)Field("_undo")!).Steps),
+                "hidden plans cannot be edited and hiding preserves book and edit history");
+            await VerifyReportGesture("Statistics");
+            Press("TogglePlans");
+            Check(!indicator.HidePlans && HasLevel(newer.Id,"Entry") && HasLevel(earlier.Id,"Stop") &&
+                ReferenceEquals(bookBeforeHide, Field("_book")), "unhide restores both overlapping plans");
+            Click(120,150); await Wait("等待入场");
+            Check(Selected().Id == newer.Id, "no hidden selection survives the toggle");
+            indicator.PlanTransparency = 100;
+            var linesOnly = Overlap();
+            Check(linesOnly.Profit == new SKColor(239,242,245) && linesOnly.Risk == linesOnly.Profit &&
+                linesOnly.Entry == normalFill.Entry && linesOnly.Entry != linesOnly.Profit,
+                "100% transparency hides both fills and preserves the entry line");
             Click(120,150);
             await Wait("等待入场");
+            indicator.PlanTransparency = 91;
             Check(Selected().Id==earlier.Id,"click inside overlapping plans selects the older plan");
             Check(DeleteKey() && Plans().Single().Id==newer.Id, "Delete removes only the selected older plan");
+            Check(!UndoKey(ModifierKeys.None) && !UndoKey(ModifierKeys.Control | ModifierKeys.Shift) &&
+                !UndoKey(focus:new System.Windows.Controls.TextBox()) && !UndoKey(alreadyHandled:true) &&
+                Plans().Single()==newer, "plain Z, Ctrl+Shift+Z, text editors and handled events bypass plan undo");
+            Check(UndoKey(checkRepeat:true) && Plans().SequenceEqual(new[] { earlier, newer }),
+                "Ctrl+Z restores the exact deleted plan in the original order without selection");
+            Click(120,150);
+            Click(120,150);
+            Check(Selected().Id==earlier.Id && DeleteKey(), "same plan can be deleted again");
             Check(!DeleteKey() && Plans().Length==1, "no selected simulation leaves Delete to the chart");
             Press("Undo");Click(120,150);
             await Wait("等待入场");
@@ -259,7 +365,24 @@ internal static class Program
             Press("CancelPending");await Wait("已撤单");
             Check(Selected().CancelledUtc==Start.AddMinutes(5) && Plans().Length==2,
                 "cancelling keeps a record with the current decision time");
-            Press("Undo");Click(120,150);Press("Delete");
+            var cancelledRow = (TrainingResult)Field("_selectedResult")!;
+            Check(UndoKey() && Plans().Single(p => p.Id == newer.Id).CancelledUtc == null,
+                "Ctrl+Z restores the pending order after cancellation");
+            // The export button must save the displayed snapshot even if the chart has since changed.
+            var csv = Path.Combine(temp, "report.csv");
+            try
+            {
+                var exportContext = new ExportContext("GC", "TimeFrame", "M5", 0.1m, 8, 1, Start);
+                TrainingReplayIndicator.WriteReport(csv, exportContext, [cancelledRow]);
+                var lines = File.ReadAllLines(csv);
+                Check(lines.Length == 2 && lines[0].EndsWith(",cancel_time_utc8", StringComparison.Ordinal) &&
+                    lines[1].Contains(newer.Id) && !lines[1].Contains(earlier.Id) &&
+                    lines[1].Contains(",\"CANCELLED\",\"0\",") &&
+                    lines[1].EndsWith(",\"2025-10-01 16:05:00\"", StringComparison.Ordinal),
+                    "CSV keeps only the reported rows and the UTC+8 cancellation time after undo");
+            }
+            finally { File.Delete(csv); }
+            Click(120,150);Check(DeleteKey(), "Delete key removes pending order");
             Click(120,150);await Wait("等待入场");
             Check(Selected().Id==earlier.Id && Plans().Length==1, "a body click selects without moving the order");
             Press("Next");
@@ -271,13 +394,29 @@ internal static class Program
             Press("Next");
             await Wait("止盈 +5");
             if(args.Length>0) {using var snap=canvas.Snapshot(); using var png=snap.Encode(SKEncodedImageFormat.Png,100); File.WriteAllBytes(args[0],png.ToArray());}
+            Check(!indicator.ShowResultsOnly && HasLevel(earlier.Id, "Stop"), "two-sided rendering is the default");
+            Press("ResultsOnly"); await WaitOverlay();
+            var winOnly = Overlap();
+            Check(indicator.ShowResultsOnly && HasLevel(earlier.Id, "Target") && !HasLevel(earlier.Id, "Stop") &&
+                HasLevel(earlier.Id, "Entry") && BodyAt(earlier.Id,120,150) && !BodyAt(earlier.Id,120,210) &&
+                winOnly.Risk == new SKColor(239,242,245) && winOnly.Profit != winOnly.Risk,
+                $"TP hides stop fill, line and hit region while keeping the entry and reward (enabled {indicator.ShowResultsOnly}, " +
+                $"target {HasLevel(earlier.Id,"Target")}, stop {HasLevel(earlier.Id,"Stop")}, entry {HasLevel(earlier.Id,"Entry")}, " +
+                $"bodies {BodyAt(earlier.Id,120,150)} {BodyAt(earlier.Id,120,210)}, pixels {winOnly})");
+            Snapshot("won");
+            Press("Back"); await Wait("持仓中"); await WaitOverlay();
+            Check(HasLevel(earlier.Id,"Stop") && HasLevel(earlier.Id,"Target") && BodyAt(earlier.Id,120,210),
+                "rewind hides future outcome and restores full plan");
+            Press("Next"); await Wait("止盈 +5"); await WaitOverlay();
+            Check(!HasLevel(earlier.Id,"Stop") && requests.Count == 1, "stepping back in reuses verified tick cache");
+            Press("ResultsOnly");
+            Check(HasLevel(earlier.Id,"Stop") && Plans().Single() == earlier, "display toggle never edits the original plan");
             await VerifyReportGesture("Statistics");
-            await VerifyReportGesture("Export");
             Press("Fold");Press("Back");
             await Wait("持仓中");
             Press("Expand");Press("Next");await Wait("止盈 +5");
             Check(requests.Count==1,"rewind clears outcome, re-advance reuses verified prints");
-            Press("Delete");Press("Undo");
+            Check(DeleteKey(), "Delete key removes settled order");Press("Undo");
             Press("Exit");Press("Start");
             Check((int)Field("_cut")! == 2,"explicit exit preserves the resume position");
             Press("Exit");Press("Pick");Click(20,180);
@@ -289,10 +428,24 @@ internal static class Program
             Check(Selected() is { EntryPrice:102, TargetPrice:98, StopPrice:107 }, "drag target only");
             Drag(120,156,168);
             Check(Selected() is { EntryPrice:101, TargetPrice:97, StopPrice:106 }, "drag entry moves both levels");
+            Check(UndoKey() && Plans()[^1] is { EntryPrice:102, TargetPrice:98, StopPrice:107 },
+                "Ctrl+Z reverses one complete entry drag with both boundaries");
+            Check(UndoKey() && Plans()[^1] is { EntryPrice:102, TargetPrice:97, StopPrice:107 },
+                "a second Ctrl+Z reverses the earlier target drag");
+            Click(120,156);
+            Drag(120,216,204);
+            Drag(120,156,168);
             Press("Undo");
             Click(120,156);
             Check(Selected() is { EntryPrice:102, TargetPrice:98, StopPrice:107 }, "undo reverts last edit");
             Press("Next");await Wait("止损 -5");
+            var loser = Selected();
+            Press("ResultsOnly"); await WaitOverlay();
+            Check(HasLevel(loser.Id,"Stop") && !HasLevel(loser.Id,"Target") && HasLevel(loser.Id,"Entry") &&
+                !BodyAt(loser.Id,120,185) && BodyAt(loser.Id,120,122), "SL on a short keeps only the loss side");
+            Snapshot("lost");
+            Press("ResultsOnly");
+            Check(!UndoKey(), "advancing clears undo and leaves Ctrl+Z to ATAS");
             Check(requests.Count==1,"a settled short with no conflict needs no more ticks");
             Press("Five");
             Check((int)Field("_cut")! == 3, "manual skip stops at the last complete candle");
@@ -301,7 +454,32 @@ internal static class Program
             Check(requests.Count==2 && requests[^1].Begin==Start.AddMinutes(15) && requests[^1].End==Start.AddMinutes(20),
                 "a second conflict rejects the fake provider's old prints");
             Press("Back");await Wait("持仓中");Press("Next");await Wait("顺序不明");
+            Press("ResultsOnly"); await WaitOverlay();
+            Check(HasLevel(Selected().Id,"Target") && HasLevel(Selected().Id,"Stop"),
+                "ambiguous exits always retain both sides");
+            Snapshot("mixed");
+            Press("ResultsOnly");
             Check(requests.Count==2,"manual stepping does not flood a provider missing the requested candle");
+            var original = Plans();
+            Press("Long");Press("AtClose");
+            Check(!UndoKey(ModifierKeys.None,key:Key.F12) && !UndoKey() && Plans().Length == original.Length+1,
+                "native drawing shortcut yields keyboard undo to ATAS");
+            Press("Short");Press("AtClose");
+            Check(UndoKey() && !UndoKey() && Plans().Length == original.Length+1,
+                "new edits rearm Ctrl+Z without crossing the native edit boundary");
+            Press("Undo");
+            Check(Plans().SequenceEqual(original), "panel undo retains simulation history across native tools");
+            Press("ResultsOnly"); await WaitOverlay();
+            indicator.HidePlans = true;
+            Paint();
+            Check(indicator.ShowResultsOnly && Field("_outcomeWork") == null && Field("_outcomes") == null,
+                "property switch suppresses result lookups without losing the result mode");
+            Press("Exit"); Press("TogglePlans"); await WaitOverlay();
+            Check(!indicator.HidePlans && indicator.ShowResultsOnly && Plans().SequenceEqual(original),
+                "detached review restores visibility without restarting training");
+            var history = ReplayUndo.Empty;
+            for (int i = 0; i < 50; i++) history = history.Push(original);
+            Check(history.Steps.Length == 32 && history.ShortcutDepth == 32, "undo storage is bounded");
         }
         finally
         {

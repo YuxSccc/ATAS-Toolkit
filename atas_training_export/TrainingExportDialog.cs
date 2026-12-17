@@ -131,7 +131,7 @@ internal sealed class TrainingExportDialog : Window
         export.Click += (_, _) => Confirm(saveCsv: true);
         actions.Children.Add(cancel);
         actions.Children.Add(overview);
-        actions.Children.Add(export);
+        if (!replayTool) actions.Children.Add(export);
         footer.Children.Add(actions);
 
         var middle = new DockPanel();
@@ -193,7 +193,7 @@ internal sealed class TrainingExportDialog : Window
         try
         {
             var request = ReadSelection();
-            string? path = saveCsv ? ChooseCsvPath() : null;
+            string? path = saveCsv ? ChooseCsvPath(this, _context) : null;
             if (saveCsv && path is null) return;
             Request = request with { Path = path };
             DialogResult = true;
@@ -223,17 +223,17 @@ internal sealed class TrainingExportDialog : Window
         return new ExportRequest(windows.AsReadOnly(), offset, _selected.IsChecked == true, _hidden.IsChecked == true);
     }
 
-    private string? ChooseCsvPath()
+    internal static string? ChooseCsvPath(Window owner, ExportContext context)
     {
         var documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
         var initialDirectory = Path.Combine(documents, "ATASExports", "Training");
-        var safeName = string.Concat(_context.Instrument.Select(x => Path.GetInvalidFileNameChars().Contains(x) ? '_' : x));
+        var safeName = string.Concat(context.Instrument.Select(x => Path.GetInvalidFileNameChars().Contains(x) ? '_' : x));
         var save = new SaveFileDialog
         {
             Title = "保存训练 CSV", Filter = "CSV 文件 (*.csv)|*.csv", DefaultExt = ".csv", AddExtension = true,
-            OverwritePrompt = true, FileName = $"training_{safeName}_{TrainingTime.FileStamp(_context.CapturedUtc)}.csv",
+            OverwritePrompt = true, FileName = $"training_{safeName}_{TrainingTime.FileStamp(context.CapturedUtc)}.csv",
             InitialDirectory = Directory.Exists(initialDirectory) ? initialDirectory : documents
         };
-        return save.ShowDialog(this) == true ? save.FileName : null;
+        return save.ShowDialog(owner) == true ? save.FileName : null;
     }
 }

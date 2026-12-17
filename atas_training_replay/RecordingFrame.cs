@@ -16,11 +16,87 @@ using Commands = OFT.Rendering.Context.CommandBufferRenderContext.CommandBufferR
 namespace TrainingPlanExport;
 
 // Owns CPU pixels only. The GPU canvas, command lists and chart objects never escape OnRender.
-internal sealed class CapturedFrame(SKBitmap pixels, string source) : IDisposable
+internal sealed class CapturedFrame(SKBitmap pixels, string source, long? systemRelativeTicks = null) : IDisposable
 {
     public string Source { get; } = source;
+    public long? SystemRelativeTicks { get; } = systemRelativeTicks;
+    public object? Context { get; set; }
     public int Width { get; } = pixels.Width;
     public int Height { get; } = pixels.Height;
+
+    // The stamp alone proves freshness, not the presence of a price chart.
+    // Ignore the replay panel, status strip and anything behind the mask.
+    internal void ValidatePlot(int maskX, Rectangle panel)
+    {
+        int visible = Math.Min(Width, maskX);
+        var bytes = pixels.GetPixelSpan();
+        int n = 0, transparent = 0, contrast = 0;
+        for (int y = Math.Min(64, Height / 8); y < Height - 4; y += 3)
+        {
+            int prev = -1;
+            for (int x = 1; x < visible - 1; x += 3)
+            {
+                if (panel.Contains(x, y)) { prev = -1; continue; }
+                int i = y * pixels.RowBytes + x * 4;
+                n++;
+                if (bytes[i + 3] < 250) ++transparent;
+                int light = bytes[i] + bytes[i + 1] * 2 + bytes[i + 2];
+                if (prev >= 0 && Math.Abs(light - prev) > 60) ++contrast;
+                prev = light;
+            }
+        }
+        if (n == 0 || transparent * 20 > n || contrast < 8)
+            throw new InvalidOperationException("未检测到可用的主图内容，已丢弃空白或透明画面。");
+    }
+
+    internal byte[] Encode()
+    {
+        using var stream = new MemoryStream();
+        if (!pixels.Encode(stream, SKEncodedImageFormat.Png, 100))
+            throw new IOException("无法编码图表 PNG。");
+        return stream.ToArray();
+    }
+
+    // Never export later chart layers to the right of a historical cut.
+    internal void MaskFuture(int? x, Color background)
+    {
+        if (x == null || x >= Width) return;
+        using var canvas = new SKCanvas(pixels);
+        canvas.ClipRect(new SKRect(Math.Max(0, x.Value), 0, Width, Height));
+        canvas.Clear(new SKColor(background.R, background.G, background.B));
+    }
+
+    internal void Annotate(ReviewMarks marks)
+    {
+        using var canvas = new SKCanvas(pixels);
+        using var paint = new SKPaint { IsAntialias = true };
+        foreach (var order in marks.Orders)
+        {
+            var gray = new SKColor(134, 145, 153);
+            void Band(int exit, SKColor color)
+            {
+                if (order.Cancelled) color = gray;
+                paint.Color = color.WithAlpha((byte)(order.Cancelled ? 8 : order.Selected ? 46 : 23));
+                canvas.DrawRect(new SKRect(order.X, Math.Min(order.Entry, exit),
+                    order.End, Math.Max(order.Entry, exit)), paint);
+                paint.Color = color;
+                paint.StrokeWidth = order.Selected ? 2 : 1;
+                canvas.DrawLine(order.X, exit, order.End, exit, paint);
+            }
+            if (order.ResultSide != "SL") Band(order.Target, new SKColor(22, 156, 129));
+            if (order.ResultSide != "TP") Band(order.Stop, new SKColor(207, 86, 77));
+            paint.Color = order.Cancelled ? gray : new SKColor(64, 137, 194);
+            paint.StrokeWidth = 2;
+            canvas.DrawLine(order.X, order.Entry, order.End, order.Entry, paint);
+        }
+        if (marks.Pointer is { } p)
+        {
+            paint.Color = new SKColor(230, 129, 24);
+            paint.Style = SKPaintStyle.Stroke;
+            paint.StrokeWidth = 2;
+            canvas.DrawCircle(p.X, p.Y, 6, paint);
+        }
+    }
 
     public void SavePng(string path)
     {

@@ -52,7 +52,7 @@ internal static class Scenario
         await Step(14300, "UndoCancel", () => chart.Press("Undo"));
         await Step(16200, "ShortTool", () => chart.Press("Short"));
         await Step(16500, "PlaceAtClose", () => chart.Press("AtClose"));
-        await Step(17200, "DeleteSelected", () => chart.Press("Delete"));
+        await Step(17200, "DeleteSelected", chart.DeleteSelected);
         await Step(18150, "UndoDelete", () => chart.Press("Undo"), true);
         await Step(19200, "AreaRemoved", () => chart.Zone = null);
         await Step(19700, "PanOneBar", () => chart.View.LastVisibleBarNumber--);

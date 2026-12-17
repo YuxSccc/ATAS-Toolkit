@@ -34,6 +34,7 @@ public sealed partial class TrainingReplayIndicator
 
     private void InvalidateResults()
     {
+        StopOutcomeLookup();
         Interlocked.Exchange(ref _work, null)?.Cancel();
         _reportBusy = 0;
         _selectedResult = null;
@@ -41,6 +42,13 @@ public sealed partial class TrainingReplayIndicator
         var previous = _statistics;
         _statistics = null;
         if (previous != null) previous.Dispatcher.BeginInvoke(new Action(previous.Close));
+    }
+
+    private TrainingBar ReadTrainingBar(int index, Session session)
+    {
+        var c = GetCandle(index) ?? throw new InvalidOperationException("K 线尚未加载完成。");
+        var start = DateTime.SpecifyKind(c.Time, DateTimeKind.Utc);
+        return new TrainingBar(index, start, start + session.Period, c.Open, c.High, c.Low, c.Close, true, c.Volume);
     }
 
     private void RefreshSelected()
@@ -137,12 +145,7 @@ public sealed partial class TrainingReplayIndicator
             }
         }
         var bars = new List<TrainingBar>(endIndex - first + 1);
-        for (int i = first; i <= endIndex; i++)
-        {
-            var c = GetCandle(i) ?? throw new InvalidOperationException("K 线尚未加载完成。");
-            var start = DateTime.SpecifyKind(c.Time, DateTimeKind.Utc);
-            bars.Add(new TrainingBar(i, start, start + session.Period, c.Open, c.High, c.Low, c.Close, true, c.Volume));
-        }
+        for (int i = first; i <= endIndex; i++) bars.Add(ReadTrainingBar(i, session));
         var loaded = TrainingWindow.AllLoaded(bars);
         var context = new ExportContext(session.Instrument, session.ChartType, session.Frame, session.Tick,
             info.TimeZoneOffset.TotalHours, TrainingAnalysis.DecisionCloseOffset, DateTime.UtcNow);
@@ -162,12 +165,13 @@ public sealed partial class TrainingReplayIndicator
         }
 
         var analysis = new ReplayAnalysis();
-        var report = await Task.Run(async () =>
+        var (report, ownRows) = await Task.Run(async () =>
         {
             Task<AnalysisReport> Analyze(IReadOnlyList<TrainingPlan> plans, int offset) =>
                 analysis.RunAsync(plans, bars, request.Windows, offset, session.Tick, request.SelectedOnly,
                     request.IncludeHidden, (b, ct) => LoadTape(session, cache, b, preview, ct), cancel);
             var result = await Analyze(own, TrainingAnalysis.DecisionCloseOffset);
+            var simulationRows = result.Rows;
             if (old.Count > 0)
             {
                 var legacy = await Analyze(old, request.EntryOffsetBars);
@@ -176,10 +180,12 @@ public sealed partial class TrainingReplayIndicator
                     result.MissingPlanHistory + legacy.MissingPlanHistory);
             }
             cancel.ThrowIfCancellationRequested();
-            if (request.Path is { } path) WriteReport(path, context, result.Rows, cancel);
-            return result;
+            return (result, simulationRows);
         }, cancel);
         cancel.ThrowIfCancellationRequested();
+        // A manual retry may have supplied ticks missing from an earlier lookup.
+        if (ShowResultsOnly && _outcomes is { } current && current.IsFor(book, cache, end))
+            current.Merge(ownRows);
         if (preview)
         {
             if (_selected != own[0].Id || _drag != null) return;
@@ -188,11 +194,6 @@ public sealed partial class TrainingReplayIndicator
             return;
         }
         var checkedText = analysis.Requested == 0 ? "" : $"   逐笔核验 {analysis.Verified}/{analysis.Requested} 根";
-        if (request.Path != null)
-        {
-            _message = $"已导出 {report.Rows.Count} 笔" + checkedText;
-            return;
-        }
         _message = $"已统计 {report.Rows.Count} 笔" + checkedText;
         if (_statistics == null)
         {
@@ -201,7 +202,9 @@ public sealed partial class TrainingReplayIndicator
             _statistics = window;
         }
         ConfigureReportWindow(_statistics, chartHost is { IsVisible: true } ? chartHost : null);
-        _statistics.Present(context, request, TrainingStatistics.Calculate(report));
+        // Bind export to these rows. Re-reading the chart can change filters or reveal later bars.
+        _statistics.Present(context, request, TrainingStatistics.Calculate(report),
+            owner => ExportSnapshot(owner, context, report.Rows));
         if (_statistics.WindowState == WindowState.Minimized) _statistics.WindowState = WindowState.Normal;
         if (!_statistics.IsVisible) _statistics.Show();
         _statistics.Activate();
@@ -226,8 +229,15 @@ public sealed partial class TrainingReplayIndicator
         return $"{(p.IsLong ? "多" : "空")} · {label} · {BracketText(p, tick)}{detail}";
     }
 
-    private static void WriteReport(string path, ExportContext context, IReadOnlyList<TrainingResult> rows,
-        CancellationToken cancel)
+    private static async Task<bool> ExportSnapshot(Window owner, ExportContext context, IReadOnlyList<TrainingResult> rows)
+    {
+        var path = TrainingExportDialog.ChooseCsvPath(owner, context);
+        if (path == null) return false;
+        await Task.Run(() => WriteReport(path, context, rows));
+        return true;
+    }
+
+    internal static void WriteReport(string path, ExportContext context, IReadOnlyList<TrainingResult> rows)
     {
         var temporary = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(path))!,
             ".replay-" + Guid.NewGuid().ToString("N") + ".tmp");
@@ -235,7 +245,6 @@ public sealed partial class TrainingReplayIndicator
         {
             using (var writer = new StreamWriter(temporary, false, new UTF8Encoding(true)))
                 TrainingCsv.Write(writer, context, rows, includeCancellation: true);
-            cancel.ThrowIfCancellationRequested();
             File.Move(temporary, path, true);
         }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
@@ -244,7 +253,10 @@ public sealed partial class TrainingReplayIndicator
     protected override void OnDispose()
     {
         Interlocked.Exchange(ref _disposed, 1);
+        lock (_listenerGate)
+            Interlocked.Exchange(ref _reviewServer, null)?.Dispose();
         StopRecording("disposed");
+        ClearUndo();
         InvalidateResults();
         lock (_nativeGate)
         {

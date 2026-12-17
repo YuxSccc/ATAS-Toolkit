@@ -1,10 +1,34 @@
 using System.IO;
 using System.Text.Json;
+using System.Windows.Input;
 using TrainingPlanExport;
 using static Program;
 
 internal sealed partial class ChartFixture
 {
+    private sealed class KeyboardSource : System.Windows.PresentationSource
+    {
+        public override System.Windows.Media.Visual RootVisual { get; set; } = null!;
+        protected override System.Windows.Media.CompositionTarget GetCompositionTargetCore() => null!;
+        public override bool IsDisposed => false;
+    }
+
+    private bool UndoByKey() => PlanKey(Key.Z, ModifierKeys.Control);
+
+    public void DeleteSelected() => Check(PlanKey(Key.Delete, ModifierKeys.None), "selected plan deleted by key");
+
+    private bool PlanKey(Key code, ModifierKeys modifiers)
+    {
+        var source = new KeyboardSource();
+        var key = new KeyEventArgs(Keyboard.PrimaryDevice, source, 1, code) { RoutedEvent = Keyboard.KeyDownEvent };
+        var up = new KeyEventArgs(Keyboard.PrimaryDevice, source, 2, code) { RoutedEvent = Keyboard.KeyUpEvent };
+        bool handled = _indicator.ProcessChartKey(key, modifiers, null, false);
+        bool released = _indicator.ProcessKeyUp(up);
+        if (handled != released || key.Handled != handled || up.Handled != released)
+            throw new InvalidOperationException("Inconsistent undo routing");
+        return handled;
+    }
+
     private static void CheckRecordingLocation(string output)
     {
         var local = Path.Combine(output, "locations", Guid.NewGuid().ToString("N"));
@@ -49,27 +73,51 @@ internal sealed partial class ChartFixture
         chart.Zone.VisibleOnCurrentTimeFrame = true;
         chart.Paint();
         Check(chart.Read("_recording") == null, "ordinary replay does not record or enable audio");
-        chart.Press("Record");
+        chart.Press("RecordWithMic");
         chart.Paint();
         var rec = (RecordingSession)chart.Read("_recording")!;
-        Check(rec.Running && !rec.WithAudio, "explicit silent record");
+        Check(rec.Running && rec.WithAudio, "explicit record requests the synthetic microphone");
+        chart.Press("ResultsOnly");
+        await chart.Settle();
+        chart.Press("ResultsOnly");
+        await chart.Settle();
         chart.Press("Long");
         await chart.Settle();
         chart.Place(11, 39160);
         await chart.Settle();
+        var atPlacement = chart.Observe();
+        chart.DragStop(39105, 39110);
+        Check(chart.UndoByKey(), "Ctrl+Z consumes an unfinished drag");
+        chart.Release();
+        await chart.Settle();
+        Check(chart.Observe().Plans.SequenceEqual(atPlacement.Plans) && chart.Observe().Undo == atPlacement.Undo,
+            "releasing a cancelled preview neither saves nor consumes a step");
         chart.DragStop(39105, 39115);
         await chart.Settle();
         chart.Release();
         await chart.Settle();
+        Check(chart.UndoByKey() && chart.Observe().Plans.SequenceEqual(atPlacement.Plans),
+            "Ctrl+Z while recording restores the pre-drag stop");
+        await chart.Settle();
+        chart.DragStop(39105, 39115);
+        chart.Release();
+        await chart.Settle();
         chart.Zone.TrueFirstPrice += 1;
         chart.Zone.TrueSecondPrice += 1;
+        Check(!chart.UndoByKey() && chart.Observe().Plans.Single().StopPrice == 3911.5m,
+            "a native rectangle change yields Ctrl+Z even when ATAS consumed the pointer");
         chart.PointAt(9, 39163);
         chart.View.OffsetX++;
         chart.Set("_nextCheck", 0L);
         await Task.Delay(450);
         chart.Paint();
         File.WriteAllBytes(Path.Combine(output, "recording-panel.png"), chart.Png());
-        chart.Press("Bookmark");
+        chart.Press("TogglePlans");
+        chart.Paint();
+        File.WriteAllBytes(Path.Combine(output, "hidden-recording-panel.png"), chart.Png());
+        chart.Set("_nextCheck", 0L);
+        await Task.Delay(450);
+        chart.Press("TogglePlans");
         chart.Paint();
         chart.Press("Next");
         await chart.Settle();
@@ -101,13 +149,18 @@ internal sealed partial class ChartFixture
         chart.Press("EndRecord");
         chart.Paint();
         await rec.Completion.WaitAsync(TimeSpan.FromSeconds(5));
-        Check(rec.Fault == "" && !Directory.EnumerateFiles(rec.DirectoryPath, "*.wav").Any(),
-            "silent recording closed, no audio files");
+        Check(rec.Fault == "" && Directory.EnumerateFiles(rec.DirectoryPath, "*.wav").Count() == 2,
+            "microphone recording closed with two synthetic audio files");
         var events = File.ReadLines(Path.Combine(rec.DirectoryPath, "events.jsonl"))
             .Select(line => JsonSerializer.Deserialize<JsonElement>(line)).ToArray();
         string Kind(JsonElement e) => e.GetProperty("kind").GetString()!;
         JsonElement Data(JsonElement e) => e.GetProperty("data");
         var kinds = events.Select(Kind).ToArray();
+        var edits = events.Where(e => Kind(e) == "action").Select(e => Data(e).GetProperty("action").GetString()).ToList();
+        Check(edits.Count(a => a == "ResultsOnly") == 2 && events.Where(e => Kind(e) == "tool").Select(Data)
+            .Any(d => d.GetProperty("resultsOnly").GetBoolean()), "recorded overlay follows result-only toggle");
+        Check(edits.Contains("CancelDrag") && edits.Count(a => a == "Undo") == 1,
+            "recorded actions distinguish committed undo, preview cancellation and native input");
         Check(kinds[0] == "session" && kinds[^1] == "stop" &&
             events.Select((e, i) => e.GetProperty("seq").GetInt32() == i+1).All(ok => ok) &&
             events.Zip(events.Skip(1)).All(pair => pair.Second.GetProperty("ms").GetInt64() >= pair.First.GetProperty("ms").GetInt64()),
@@ -115,18 +168,31 @@ internal sealed partial class ChartFixture
         if (kinds.Any(k => k.EndsWith("error")))
             throw new InvalidDataException(string.Join("\n", events.Where(e => Kind(e).EndsWith("error"))));
         var points = events.Where(e => Kind(e) == "checkpoint").Select(Data).ToList();
+        var fill = points[0].GetProperty("state").GetProperty("tool").GetProperty("fillAlpha");
+        Check(fill.GetProperty("normal").GetInt32() == 23 && fill.GetProperty("focus").GetInt32() == 46 &&
+              fill.GetProperty("cancelled").GetInt32() == 8, "recorded chart preserves plan fill levels");
         Check(points.Select(e => e.GetProperty("reason").GetString()).ToHashSet()
-            .IsSupersetOf(["start","periodic","bookmark","rewind","pause","resume","stop"]),
-            "periodic, boundary and user checkpoints");
+            .IsSupersetOf(["start","periodic","rewind","pause","resume","stop"]),
+            "periodic and boundary checkpoints");
         Check(points.First().GetProperty("state").GetProperty("drawings")[0].GetProperty("id").GetString() == "before" &&
             points.Last().GetProperty("state").GetProperty("drawings").GetArrayLength() == 0,
             "existing drawing recorded, removal confirmed");
         Check(events.Where(e => Kind(e) == "comparison").Select(Data).Any(d => d.GetProperty("inspect").GetBoolean()),
             "unannounced changes flagged before correction");
-        Check(Array.IndexOf(kinds, "pause") + 1 == Array.IndexOf(kinds, "resume"), "no chart events while paused");
+        var chartKinds = kinds.Where(k => !k.StartsWith("audio_", StringComparison.Ordinal)).ToArray();
+        Check(Array.IndexOf(chartKinds, "pause") + 1 == Array.IndexOf(chartKinds, "resume"), "no chart events while paused");
         JsonElement StateAt(string reason) => points.Single(p => p.GetProperty("reason").GetString() == reason)
             .GetProperty("state");
         var paused = StateAt("pause");
+        var hidden = points.Select(p => p.GetProperty("state"))
+            .First(s => s.GetProperty("tool").GetProperty("hidePlans").GetBoolean());
+        Check(edits.Count(a => a == "TogglePlans") == 2 &&
+            hidden.GetProperty("tool").GetProperty("hidePlans").GetBoolean() &&
+            hidden.GetProperty("plans").GetArrayLength() == 1 &&
+            !paused.GetProperty("tool").GetProperty("hidePlans").GetBoolean() &&
+            hidden.GetProperty("plans")[0].GetProperty("id").GetString() ==
+                paused.GetProperty("plans")[0].GetProperty("id").GetString(),
+            "a hidden checkpoint retains the plan and its identity across visibility changes");
         var resumed = StateAt("resume");
         var before = paused.GetProperty("view");
         var after = resumed.GetProperty("view");
@@ -145,19 +211,16 @@ internal sealed partial class ChartFixture
               events.Zip(events.Skip(1)).All(p => p.First.GetProperty("activeMs").GetInt64() <=
                   p.Second.GetProperty("activeMs").GetInt64()),
             "resume clears pre-pause focus and recorded durations match the panel");
-        var bookmark = Array.IndexOf(kinds, "bookmark");
-        Check(bookmark >= 0 && points.Any(p => p.GetProperty("reason").GetString() == "bookmark") &&
-              events[bookmark].GetProperty("activeMs").GetInt64() == events[bookmark].GetProperty("ms").GetInt64(),
-            "bookmark and checkpoint share the recording timeline");
-        Check(kinds.Contains("plans") && kinds.Contains("pointer") && kinds.Contains("rewind") && kinds.Contains("bookmark"),
-            "simulation, pointer, rewind and bookmark events");
+        Check(kinds.Contains("plans") && kinds.Contains("pointer") && kinds.Contains("rewind") &&
+            !kinds.Contains("bookmark") && kinds.Count(k => k == "audio_start") == 2,
+            "simulation, pointer, rewind and microphone events without bookmarks");
         Check(events.Where(e => Kind(e) == "tool").Select(Data)
             .Any(t => t.GetProperty("preview").ValueKind == JsonValueKind.Object &&
                       t.GetProperty("preview").GetProperty("stopPrice").GetDecimal() == 3911.5m),
             "short drag preview survives throttling");
         var capturedBars = events.Where(e => Kind(e) == "bars").SelectMany(e => Data(e).EnumerateArray()).ToArray();
         Check(capturedBars.Select(b => b.GetProperty("openUtc").GetDateTime()).Distinct().Count() == capturedBars.Length,
-            "no duplicate bars across rewind, bookmark and resume");
+            "no duplicate bars across rewind and resume");
         Check(capturedBars.Length > 0 && capturedBars.Max(e => e.GetProperty("index").GetInt32()) == 12 &&
             capturedBars.All(e => e.GetProperty("levels").GetArrayLength() > 0), "visible historical levels without future candles");
         Check(kinds.Contains("frame") && events.Where(e => Kind(e) == "frame")
@@ -165,7 +228,7 @@ internal sealed partial class ChartFixture
             "only detached chart samples saved");
         Console.WriteLine(rec.DirectoryPath);
         chart._indicator.ScreenshotSeconds = 0;
-        chart.Press("Record");
+        chart.Press("RecordWithMic");
         chart.Paint();
         var noFrames = (RecordingSession)chart.Read("_recording")!;
         for (int i = 0; i < 2; i++)
